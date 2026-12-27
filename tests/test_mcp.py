@@ -195,6 +195,28 @@ class TestTools(unittest.TestCase):
                            output_path=os.path.join(folder, "award.csv"))
         self.assertEqual((saved["tco"], len(saved["exceptions"])), (50, 1))
 
+    def test_exceptions_can_be_counted_by_part(self):
+        # p needs two suppliers and only late ones quote: two exceptions, on one part.
+        rows = [{"part": "p", "supplier": s, "demand": 10, "unit_cost": c, "min_suppliers": 2, "lead_time": 60}
+                for s, c in (("a", 5), ("b", 6))]
+        rows += [{"part": "q", "supplier": s, "demand": 10, "unit_cost": c, "lead_time": d}
+                 for s, c, d in (("a", 5, 60), ("c", 9, 10))]
+        asked = {"rows": rows, "corrections": [{"max_lead_time": 30}]}
+        by_award = answer("find_exceptions", **asked, rules=["max_lead_time"])
+        by_part = answer("find_exceptions", **asked, rules=["max_lead_time"], per="part")
+        self.assertEqual((by_award["fewest_possible"], by_part["fewest_possible"]), (2, 1))
+        self.assertIn("per set to part", by_award["counting"])
+        self.assertIn("At least 1 part needs", by_part["say_to_user"])
+        self.assertEqual(len(by_part["options"][0]["where"]), 2)
+        self.assertIn("with exceptions on at most 1 part", by_part["options"][0]["proof"])
+        with tempfile.TemporaryDirectory() as folder:
+            def save(name, **per):
+                return answer("write_award", **asked, exceptions={"rules": ["max_lead_time"], "count": 1, **per},
+                              output_path=os.path.join(folder, name))
+            self.assertEqual(save("award.csv")["status"], "infeasible")
+            saved = save("part.csv", per="part")
+        self.assertEqual((saved["status"], saved["tco"]), ("ok", by_part["options"][0]["tco"]))
+
     def test_the_rest_answer(self):
         self.assertEqual(answer("validate_data", file=TINY)["status"], "ok")
         self.assertEqual(len(answer("read_rules", file=SAMPLE)["parts"]), 2)

@@ -634,7 +634,9 @@ switch(J, Money, Unit, sw(Js, 0, Hi, Lv)) :-
 
 %! solve_model(+Options, -Result) is det.
 %
-%  Options: kind(single|multi), parts(Ps), deadline(T), max_cost(Money).
+%  Options: kind(single|multi), parts(Ps), deadline(T), max_cost(Money),
+%  any_award to stop at the first one, and near(Money) to stop at one that is
+%  close to the best, as seen from Money.
 %  Result = award(Status, Cost, Bound, [Part-[Supplier-[Offer-Q,...],...],...])
 %         | infeasible | unknown(Bound).
 %  Status is `optimal` or `feasible`; Cost and Bound are rational money.
@@ -643,7 +645,7 @@ solve_model(Options, Result) :-
     ( memberchk(kind(Kind), Options) -> true ; Kind = single ),
     ( memberchk(parts(Ps), Options) -> true ; all_parts(Kind, Ps) ),
     ( memberchk(deadline(DL), Options) -> true ; DL = inf ),
-    ( memberchk(any_award, Options) -> Gap = inf ; model_gap(Gap) -> true ; Gap = 1.0e-6 ),
+    ( memberchk(any_award, Options) -> Gap = inf ; memberchk(near(A), Options) -> Gap = near(A) ; model_gap(Gap) -> true ; Gap = 1.0e-6 ),
     ( memberchk(max_cost(Max), Options) -> true ; Max = inf ),
     S = inc(none, none, Max, inf),
     forall(picks(Kind, Ps, Picks), solve_picks(Kind, Ps, Picks, DL, Gap, S)),
@@ -658,10 +660,11 @@ solve_model(Options, Result) :-
 all_parts(single, Ps) :- parts(Ps).
 all_parts(multi, Ps) :- findall(P, period_demand(P,_,_), L), sort(L, Ps).
 
-solve_picks(Kind, Ps, Picks, DL, Gap, S) :-
-    (   \+ ( Gap == inf, arg(1, S, C0), C0 \== none ),
+solve_picks(Kind, Ps, Picks, DL, Gap0, S) :-
+    (   \+ ( Gap0 == inf, arg(1, S, C0), C0 \== none ),
         compile(Kind, Ps, Picks, problem(Event, Scale, Const, Offers))
     ->  cutoff(S, Scale, Const, Cut),
+        ( Gap0 = near(A0) -> A is floor(A0*Scale - Const), Gap = near(A) ; Gap = Gap0 ),
         optimize(Event, [deadline(DL), cutoff(Cut), gap(Gap)], R),
         note_result(R, Kind, Scale, Const, Offers, S)
     ;   true

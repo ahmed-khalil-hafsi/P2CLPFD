@@ -75,8 +75,10 @@ Everything that decides is integer arithmetic, so "optimal" means optimal.
 %         | unknown(LowerBound)                    time ran out, none found
 %  Solution = [Id-Xs, ...] in block order.
 %  Options: gap(inf) stop at the first award; gap(G) after 2 seconds, stop once within G (0.000001 = a
-%  millionth) of the bound; deadline(T) absolute time; cutoff(U) ignore costs
-%  >= U (then `infeasible` means "nothing cheaper than U").
+%  millionth) of the bound; gap(near(A)) stop once that is an eighth of the way
+%  from the award to a cost of A, or soon after finding an award; deadline(T)
+%  absolute time; cutoff(U) ignore costs >= U (then `infeasible` means
+%  "nothing cheaper than U").
 optimize(event(Blocks, Rows0, Sws, Packs, NC, Unit, MaxOn), Options, Result) :-
     ( memberchk(deadline(DL), Options) -> true ; DL = inf ),
     ( memberchk(cutoff(Cut), Options) -> true ; Cut = inf ),
@@ -315,6 +317,8 @@ least_bound([], LB, LB).
 %  Proving the last few millionths can take longer than everything before
 %  it. After a fair try, stop at a gap nobody would act on, and say so.
 close_enough(inf, _, st(U, _, _, _, _), _) :- !, U \== none.
+close_enough(near(A), _, st(U, _, _, N, _), LB) :- !,
+    U \== none, ( N > 8 ; 8*(U - LB) =< abs(A - U) ), !.
 close_enough(Gap, T0, st(U, _, _, _, _), LB) :-
     Gap > 0, U \== none, U - LB =< Gap*U,
     get_time(T), T - T0 > 2.

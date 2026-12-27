@@ -82,3 +82,4 @@ jobs:
       - run: pip install scipy
       - run: python benchmarks/benchmark.py --random 200
       - run: python benchmarks/benchmark.py --exceptions 40
+      - run: python benchmarks/benchmark.py --targets 20

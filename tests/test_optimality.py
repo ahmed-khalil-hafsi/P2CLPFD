@@ -508,6 +508,26 @@ class TestAgainstBruteForce(unittest.TestCase):
                     checked += 1
         self.assertGreater(checked, 20)
 
+    def test_a_price_cut_short_wins_and_the_one_above_it_loses(self):
+        rng = random.Random(1)
+        rows = [{"part": f"p{p}", "supplier": f"s{s}", "demand": demand, "unit_cost": round(price * rng.uniform(0.8, 1.2)),
+                 "spend_share_cap": 30}
+                for p, demand, price in ((p, rng.randint(100, 5000), rng.randint(20, 500)) for p in range(30))
+                for s in range(5)]
+        self.solver.load_rows(rows)
+        today = self.solver.solve()["tco"]
+        report = self.solver.targets(limit=1000, time_limit=5)
+        short = [t for t in report["targets"] if not t["exact"] and t["winning_quote"] > 1]
+        self.assertGreater(len(short), 3)
+        for t in short[:: len(short) // 3]:
+            with self.subTest(target=t):
+                self.assertGreater(t["winning_quote_below"], t["winning_quote"])
+                who = {"supplier": t["supplier"], "part": t["part"]}
+                wins = self.solver.solve(changes={**who, "unit_cost": f"{t['winning_quote'] - 0.01:.6f}"})
+                loses = self.solver.solve(changes={**who, "unit_cost": f"{t['winning_quote_below']:.6f}"})
+                self.assertLess(wins["tco"], today)
+                self.assertGreaterEqual(loses["tco"], today - 1e-6)
+
     def test_every_quote_that_could_win_gets_a_winning_price(self):
         """Limits on spend move with the price, which once made some quotes vanish from the list."""
         checked = 0

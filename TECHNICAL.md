@@ -193,9 +193,12 @@ search splits on the rest. Good awards come from moving one supplier at a time t
 **Bundles.** The parts that share bundles are solved together, branching on whether each bundle is taken.
 
 **Questions about an award.** A winning quote is found by asking what discount makes the cheapest award that uses the
-supplier break even, and repeating at that discount until nothing cheaper appears. Limits on shares of
-spend move with the price, so there the search closes in on the nearest price at which the award keeps them. One hard
-quote cannot use up the time of the others, and a price that is not proven in time says so. A rule's cost comes from loosening it
+supplier break even, and then whether any award pays one cent below that discount. If one does, it needs less, and the
+question is asked again. Limits on shares of spend move with the price, so there the search also closes in on the nearest
+price at which the award keeps them. Every quote gets a quick look first and longer ones in turn, on up to four cores. When
+time runs out, the answer is a price that wins and a higher one that was proven not to. Where rules or rebates look at
+spend, a price above that can win again, because the supplier then bills enough to reach a level. That is not searched
+for. A rule's cost comes from loosening it
 and solving again. A fix comes from removing one rule, then searching for the least it has to move.
 
 **Exceptions.** An exception is one supplier's award on one part that breaks a rule. The optimizer treats their number as

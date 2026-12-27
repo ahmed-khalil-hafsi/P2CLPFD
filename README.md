@@ -160,7 +160,7 @@ Those events have 5 suppliers. The rules on money and bundles are new, and these
 | 300 parts, 12 suppliers, 25% of spend each, minimum orders, tooling | 0.4 s |
 | 300 parts, 12 suppliers, bundles of ten parts | 0.3 s |
 | 300 parts, 12 suppliers, at most 5 of them, minimum orders | 2.7 s, to within 0.0001% |
-| 300 parts, 12 suppliers, two rebate levels each, minimum orders | 20 s, to within 0.2% |
+| 300 parts, 12 suppliers, two rebate levels each, minimum orders | 60 s, to within 0.002% |
 | 1,000 parts, 20 suppliers, 20% of spend each, dual sourcing, minimum orders | 2.2 s |
 
 The number of units does not matter: a million take as long as ten.

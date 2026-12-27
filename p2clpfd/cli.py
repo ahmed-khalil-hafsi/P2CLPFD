@@ -180,11 +180,16 @@ def _render_sensitivity(report: dict) -> str:
     return "\n".join(out)
 
 
+def _wins_below(target: dict) -> str:
+    known, most = price(target["winning_quote"]), price(target.get("winning_quote_below", target["winning_quote"]))
+    return known if target["exact"] or known == most else f"{known} to {most}"
+
+
 def _render_targets(report: dict) -> str:
     out = [_heading("What each losing quote would have to become")]
     rows = [
         [t["supplier"], t["part"], price(t["quoted_price"]),
-         price(t["winning_quote"]) + ("" if t["exact"] else " or more") if t["winning_quote"] > 0 else "no price wins",
+         _wins_below(t) if t["winning_quote"] > 0 else "no price wins",
          percent(t["gap_pct"])]
         for t in report["targets"]
     ]
@@ -192,6 +197,8 @@ def _render_targets(report: dict) -> str:
     if report["not_priced"]:
         out.append(f"\n{report['not_priced']} more quotes were not priced in the time allowed. Name a supplier or part "
                    f"to price those first.")
+    if not all(t["exact"] for t in report["targets"]):
+        out.append("\nWhere two prices are given, time ran out: the first one wins and the second one does not.")
     return "\n".join(out)
 
 
@@ -218,7 +225,8 @@ def _render_why(answer: dict, supplier: str, part: str) -> str:
         else:
             lines.append(f"They quoted {price(answer['quoted_price'])}, and no price above zero would win.")
         if not answer.get("exact", True) and answer["winning_quote"] > 0:
-            lines.append("Time ran out, so a somewhat higher price may win too.")
+            lines.append(f"Time ran out, so a somewhat higher price may win too, but not "
+                         f"{price(answer['winning_quote_below'])}.")
     elif answer.get("undecided"):
         lines.append("The price that would win was not found in the time allowed.")
     asked = answer.get("asked")

@@ -421,7 +421,8 @@ def _price_targets(args: dict) -> dict:
         report["next"] = (f"{report['not_priced']} quotes were not priced in the time allowed, so do not call this list "
                           f"complete. Name the supplier or part that matters.")
     if not all(t["exact"] for t in report["targets"]):
-        report["exact_false_means"] = "They win at winning_quote. Time ran out, so a somewhat higher price may win too."
+        report["exact_false_means"] = "They win at winning_quote. Time ran out, so a somewhat higher price may win too, " \
+                                      "but winning_quote_below does not."
     return report
 
 

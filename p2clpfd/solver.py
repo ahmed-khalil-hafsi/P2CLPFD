@@ -381,8 +381,9 @@ class Solver:
             ``winning_quote`` and ``gap_pct`` for each losing quote. At
             exactly the winning quote they tie with today's award. When
             time ran out on a quote ``exact`` is False: it wins at that
-            price, and perhaps at a higher one. ``not_priced`` counts the
-            quotes nothing is known about.
+            price, and perhaps at a higher one below
+            ``winning_quote_below``. ``not_priced`` counts the quotes
+            nothing is known about.
         """
         answer = self._ask("targets", None, time_limit, limit=limit, **self._named(supplier, part))
         return {**answer, "status": _WORDS.get(answer["status"], answer["status"])}

@@ -300,6 +300,58 @@ def compare_exceptions(solver: Solver, count: int) -> int:
     return wrong
 
 
+def compare_targets(solver: Solver, count: int) -> int:
+    """Does each losing quote win just below its winning price, and not just above it?
+
+    With a rebate on spend, or another rule on spend, a price that loses can win again when it is raised:
+    the supplier then bills enough. So a win a step above counts as wrong only if there is no loss before it."""
+    wrong = unproven = checked = again = 0
+    for seed in range(count):
+        rng = random.Random(seed)
+        rules = {**random_rules(rng), "demand": rng.choice([(3, 12), (20, 400)])}
+        rows = event(seed, rng.randint(2, 8), rng.randint(2, 6), rules)
+        solver.load_rows(rows)
+        try:
+            today = solver.solve(time_limit=20)
+        except SolveTimeout:
+            continue
+        if today is None or not today["optimal"]:
+            continue
+        won = {(s["supplier"], a["part"]) for a in today["allocations"] for s in a["suppliers"]}
+        report = solver.targets(limit=1000, time_limit=20)
+        unproven += report["not_priced"]
+        priced = {(t["supplier"], t["part"]): t for t in report["targets"]}
+        close = max(0.01, 1e-7 * today["tco"])  # what HiGHS can tell apart
+        for row in rows:
+            who = row["supplier"], row["part"]
+            if "bundle" in row or who in won or report["not_priced"]:
+                continue
+            target = priced.get(who)
+            step = max(0.02, 0.001 * row["unit_cost"])
+            # (price, whether the award should then be cheaper than today's)
+            claims = [(0, False)] if target is None else [
+                (max(0, target["winning_quote"] - step), True),
+                (target.get("winning_quote_below", target["winning_quote"]) + step, False)]
+            for price, cheaper in claims:
+                status, best, _ = highs([{**r, "unit_cost": price} if r is row else r for r in rows], 15)
+                checked += 1
+                if status != "optimal":
+                    unproven += 1
+                elif cheaper != (best < today["tco"] - close):
+                    if target and not cheaper and highs(
+                            [{**r, "unit_cost": price - step + 0.0101} if r is row else r for r in rows],
+                            15)[1] >= today["tco"] - close:
+                        again += 1
+                    elif cheaper and best <= today["tco"] + close and step * row.get("moq", 1) < 2 * close:
+                        unproven += 1  # they win too little there to see it
+                    else:
+                        wrong += 1
+                        print("DISAGREE", seed, who, price, cheaper, today["tco"], best)
+    print(f"{count} random events, {checked} claims about winning prices: "
+          f"{wrong} disagreements, {again} that win again higher up, {unproven} not proven by both")
+    return wrong
+
+
 def compare_random(solver: Solver, count: int) -> int:
     wrong = unproven = feasible = 0
     for seed in range(count):
@@ -322,6 +374,7 @@ def main() -> int:
     parser.add_argument("--highs", action="store_true")
     parser.add_argument("--random", type=int, metavar="N")
     parser.add_argument("--exceptions", type=int, metavar="N")
+    parser.add_argument("--targets", type=int, metavar="N")
     parser.add_argument("--write", metavar="DIR")
     parser.add_argument("--time-limit", type=float, default=20)
     args = parser.parse_args()
@@ -330,6 +383,8 @@ def main() -> int:
         solver.solve()  # start the engine, so no case pays for it
         if args.exceptions:
             return 1 if compare_exceptions(solver, args.exceptions) else 0
+        if args.targets:
+            return 1 if compare_targets(solver, args.targets) else 0
         if args.random:
             return 1 if compare_random(solver, args.random) else 0
         for i, (name, (parts, suppliers, rules)) in enumerate(CASES.items()):

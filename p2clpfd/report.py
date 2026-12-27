@@ -868,11 +868,11 @@ def _subtitle(payload: dict) -> str:
     if steps:
         scope += f" and splits volume in steps of {'/'.join(percent(s) for s in sorted(steps))}"
     if award.get("optimal", True):
-        return f"Proven to be the cheapest award that {scope}.{left_out(award)}"
+        return f"Proven to be the cheapest award that {scope}.{_e(left_out(award))}"
     gap = money(award["tco"] - award["lower_bound"])
     return (
         f"An award that {scope}. It is at most {gap} ({percent(award['gap_pct'])}) "
-        f"above the cheapest one possible.{left_out(award)}"
+        f"above the cheapest one possible.{_e(left_out(award))}"
     )
 
 

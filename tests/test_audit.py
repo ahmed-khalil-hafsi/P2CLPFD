@@ -135,6 +135,26 @@ class TestVerify(unittest.TestCase):
         self.assertIn("Changed after reading the file", page)
         self.assertEqual(verify(write(self, page, ".html"), SAMPLE)["status"], "ok")
 
+    def test_what_narrows_the_claim_is_said(self):
+        source = write(self, "part,supplier,demand,unit_cost\np,a,10,1\np,b,10,2\nq,a,,1\n")
+        from p2clpfd import report
+        with Solver(source) as solver:
+            exclude = {"supplier": "a", "part": "p", "exclude": True}
+            solver.correct(exclude)
+            exclude["supplier"] = "b"  # reusing the dict must not change the record
+            solver.set_award_grid(50)
+            page = write(self, report.render_html(report.build(solver, source)), ".html")
+        said = cli("verify", page, source).stdout
+        for words in ('"supplier": "a"', "steps of 50%", "after the changes", "NOT INCLUDED"):
+            self.assertIn(words, said)
+
+    def test_hiding_a_missing_part_is_noticed(self):
+        source = write(self, "part,supplier,demand,unit_cost\np,a,10,1\nq,a,,1\n")
+        with open(self.report(source, "--json", suffix=".json"), encoding="utf-8") as fh:
+            record = json.load(fh)
+        del record["allocation"]["left_out"]
+        self.assertEqual(verify(write(self, json.dumps(record), ".json"), source)["status"], "failed")
+
     def test_names_cannot_break_out_of_the_record(self):
         source = write(self, 'part,supplier,demand,unit_cost\np,"</pre><script>x</script>&lt;",10,1\n')
         path = self.report(source)
@@ -147,6 +167,14 @@ class TestVerify(unittest.TestCase):
         self.assertNotIn("path", read_record(path)["source"])
         with open(path, encoding="utf-8") as fh:
             self.assertNotIn(os.path.dirname(SAMPLE), fh.read())
+
+    def test_damaged_records_give_a_message(self):
+        for award in ({"tco": 1}, {"tco": "x", "allocations": []}, {"tco": 1, "allocations": [1]}, {"allocations": []}, 5,
+                      {"tco": 1, "allocations": [{"part": "part1", "suppliers": [{"supplier": "supplier2"}]}]}):
+            damaged = write(self, json.dumps({"source": {}, "allocation": award}), ".json")
+            with self.assertRaises(DataError, msg=award):
+                if verify(damaged, SAMPLE)["status"] == "failed":
+                    raise DataError("noticed")
 
     def test_other_files_are_refused(self):
         for text in ("<html></html>", "[]", '{"a": 1}', "[" * 100_000):

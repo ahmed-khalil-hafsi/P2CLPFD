@@ -35,7 +35,7 @@ from . import __version__
 from .errors import DataError, EngineError, SolveTimeout, SwiPrologNotFound
 from .safety import printable, write_whole
 from .solver import DEFAULT_TIME_LIMIT, Solver
-from .text import fix, limit, listed, money, percent, price, proof, rule_name, units
+from .text import fix, left_out, limit, listed, money, percent, price, proof, rule_name, units
 
 EXIT_OK = 0
 EXIT_NO_ANSWER = 1
@@ -274,7 +274,15 @@ def _render_verify(result: dict) -> str:
     out = [_heading(headline)]
     out += [f"  {_RESULTS[c['result']]}  {c['name']}: {c['message']}" for c in result["checks"]]
     out.append(f"\nRecorded in the report: total cost {money(result['tco'])}, made {result['generated_at']} with "
-               f"P2CLPFD {result['version']}.\nCompare it with the document you were given, whose text could have been edited.")
+               f"P2CLPFD {result['version']}.")
+    if result["award_step"]:
+        out.append(f"Awards were limited to steps of {percent(result['award_step'])}, which can cost more than a free split.")
+    if result["corrections"]:
+        out.append("The report changed the file's data before solving. These changes are applied here too:")
+        out += [f"  - {c if isinstance(c, str) else json.dumps(c, ensure_ascii=False)}" for c in result["corrections"]]
+    if result["left_out"]:
+        out.append(left_out(result).strip())
+    out.append("Compare it with the document you were given, whose text could have been edited.")
     rows = [[a["part"], s["supplier"], units(s["qty"]), price(s["unit_cost"])]
             for a in result["allocations"] for s in a["suppliers"]]
     return "\n".join([*out, "", _table(rows, ["part", "supplier", "qty", "unit"])])
@@ -530,7 +538,7 @@ def cmd_report(args: argparse.Namespace) -> int:
     wanted = _scenarios(args) if (args.scenario or args.scenarios_file) else None
     payload = report.build(
         _load(args), args.file, scenarios=wanted, include_trace=not args.no_trace,
-        sensitivity_step=args.step, command=_command_line(),
+        sensitivity_step=args.step, command=_command_line(args.file, args.output, args.scenarios_file),
     )
     document = json.dumps(payload, indent=2, ensure_ascii=False) if args.json else report.render_html(payload)
     if args.output in (None, "-"):
@@ -544,9 +552,12 @@ def cmd_report(args: argparse.Namespace) -> int:
     return EXIT_OK if payload["tco"] is not None else EXIT_NO_ANSWER
 
 
-def _command_line() -> str:
-    """What was typed, with full paths cut to the name: folders can name people and projects."""
-    return " ".join(["p2clpfd", *(shlex.quote(os.path.basename(a) if os.path.isabs(a) else a) for a in sys.argv[1:])])
+def _command_line(*paths: Optional[str]) -> str:
+    """What was typed, with each path cut to its name: folders can name people and projects."""
+    words = sys.argv[1:]
+    for path in filter(None, paths):
+        words = [w[: -len(path)] + os.path.basename(path) if w.endswith(path) else w for w in words]
+    return " ".join(["p2clpfd", *map(shlex.quote, words)])
 
 
 def cmd_verify(args: argparse.Namespace) -> int:

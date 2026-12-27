@@ -14,6 +14,7 @@ so calls can come in any order.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from fractions import Fraction
 from typing import Any, Optional, Union
@@ -124,7 +125,8 @@ class Solver:
     def correct(self, changes: Changes) -> None:
         """Fix the loaded data itself, for every later question. Reports list what was changed."""
         self._event = _changes.apply(self._event, changes)
-        self.corrections += changes if isinstance(changes, list) else [changes]
+        # A copy, in the form a report can hold: the caller may reuse theirs.
+        self.corrections += json.loads(json.dumps(changes if isinstance(changes, list) else [changes], default=str))
         self._send()
 
     def engine_version(self) -> str:
@@ -181,16 +183,7 @@ class Solver:
             SolveTimeout: time ran out before any legal award was found.
         """
         award = _award(self._ask("solve", changes, time_limit, max_cost=self._scaled(max_cost)))
-        return self._with_left_out(award)
-
-    def _with_left_out(self, award: Optional[dict]) -> Optional[dict]:
-        """Name the parts an award does not cover, so that nobody takes it for the whole event."""
-        if award is not None:
-            missing = sorted({p for _, p in self._event.quotes()} - {k[1] for k in self._event.facts if k[0] == "demand"}
-                             - {a["part"] for a in award["allocations"]})
-            if missing:
-                award["left_out"] = missing
-        return award
+        return _with_left_out(award, _changes.apply(self._event, changes) if changes else self._event)
 
     def _scaled(self, money: Optional[float]) -> Optional[Fraction]:
         """Money in the engine's unit, the smallest one the event uses."""
@@ -426,7 +419,7 @@ class Solver:
         priced = self._levers(sensitivity_step, None)
         answer = priced.pop("solution")
         timed_out = answer["status"] == "unknown"
-        solution = None if timed_out else self._with_left_out(_award(answer))
+        solution = None if timed_out else _with_left_out(_award(answer), self._event)
         facts = {
             "validation": validation,
             "solution": solution,
@@ -449,6 +442,14 @@ def _digest(path: str) -> str:
         for block in iter(lambda: fh.read(1 << 20), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def _with_left_out(award: Optional[dict], event: Event) -> Optional[dict]:
+    """Name the parts an award does not cover, so that nobody takes it for the whole event."""
+    missing = event.without_demand()
+    if award is not None and missing:
+        award["left_out"] = missing
+    return award
 
 
 # ── answers ───────────────────────────────────────────────────────────────

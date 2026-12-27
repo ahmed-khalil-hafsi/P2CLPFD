@@ -41,6 +41,8 @@ An agent can be misled by text it reads, so the MCP server is limited whatever i
 
 - **Stop an agent from believing a file.** A part name can still read like an instruction. Names are put on one
   line and refused above 300 characters, but let a person confirm the award.
+- **Tell apart letters that look the same.** A Cyrillic "а" in place of a Latin "a" still makes a second supplier. Compare
+  the supplier list with your own when a cap matters.
 - **Bound memory exactly.** A valid file near the limits can take a gigabyte or more. The engine may use up to 4 GB. If
   you process strangers' files on a shared server, run it in a container with a memory limit.
 - **Control who may see or approve an award.** It has no users or roles. Use file permissions and your approval process.

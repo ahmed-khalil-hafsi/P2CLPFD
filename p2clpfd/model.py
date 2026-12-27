@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import difflib
 import re
+import unicodedata
 from fractions import Fraction
 from typing import Any, NamedTuple, Optional
 
@@ -245,6 +246,10 @@ class Event:
             (k[1], k[2]) for k in self.facts
             if k[0] in ("cost", "tier") and supplier in (None, k[1]) and part in (None, k[2])
         })
+
+    def without_demand(self) -> list[str]:
+        """Parts someone quoted on that nobody says how many to buy of."""
+        return sorted({p for _, p in self.quotes()} - {k[1] for k in self.facts if k[0] == "demand"})
 
     def copy(self) -> "Event":
         twin = Event()
@@ -583,7 +588,7 @@ def _look_alike(event: Event) -> None:
     for what, names, ignored in (("supplier", event.suppliers, r"[\W_]+"), ("part", event.parts, r"\s+")):
         spelled: dict[str, list[str]] = {}
         for name in names:
-            spelled.setdefault(re.sub(ignored, "", name.casefold()) or name, []).append(name)
+            spelled.setdefault(re.sub(ignored, "", unicodedata.normalize("NFKC", name).casefold()) or name, []).append(name)
         for same in spelled.values():
             if len(same) > 1:
                 event.note(f"{' and '.join(map(repr, same))} are read as different {what}s. If they are the same one, "

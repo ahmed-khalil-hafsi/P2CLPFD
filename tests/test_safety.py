@@ -62,6 +62,10 @@ class TestExcel(unittest.TestCase):
         with self.assertRaisesRegex(DataError, "past the last column"):
             sheet.read(self.book(HEAD + row(("ZZZZZZZ2", "x"))))
 
+    def test_a_few_bytes_cannot_ask_for_a_billion_cells(self):
+        with self.assertRaisesRegex(DataError, "more than 10,000,000 cells"):
+            sheet.read(self.book(HEAD + row(("XFD2", "x")) * 700))
+
     def test_document_types_are_refused(self):
         for entity in ('"aaaa"', 'SYSTEM "file:///etc/passwd"'):
             path = self.book(HEAD + row(("A2", "&e;")), f"<!DOCTYPE x [<!ENTITY e {entity}>]>")
@@ -87,9 +91,19 @@ class TestExcel(unittest.TestCase):
 
 class TestNames(unittest.TestCase):
     def test_names_that_look_alike_are_alike(self):
-        for name in ("Acme  GmbH", " Acme\nGmbH", "Acme\u00a0GmbH", "Ac\u200bme GmbH", "\ufeffAcme GmbH", "Acme \x1b\u202eGmbH"):
+        for name in ("Acme  GmbH", " Acme\nGmbH", "Acme\u00a0GmbH", "Ac\u200bme GmbH", "\ufeffAcme GmbH", "Acme \x1b\u202eGmbH",
+                     "Acme \u200b GmbH", "Acme GmbH\u200d", "Acme GmbH\u3164", "Ac\u200cme GmbH", "Acme\ufe0f GmbH"):
             self.assertEqual(clean_name(name), "Acme GmbH", repr(name))
         self.assertEqual(clean_name("Mu\u0308ller"), "M\u00fcller")
+        persian = "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645"  # the joiner is part of the spelling
+        self.assertEqual(clean_name(persian), persian)
+
+    def test_a_name_copied_from_the_file_is_found(self):
+        rows = [quote(part="ABC  1", supplier="b  c"), quote(part="ABC  1", supplier="d", unit_cost=5)]
+        self.assertFalse(call("solve_allocation", rows=rows, parts=["ABC  1"])[0])
+        self.assertIn('"part":"ABC 1"', call("solve_trace", rows=rows, parts=["ABC  1"])[1])
+        with Solver(rows) as solver:
+            self.assertEqual(solver.solve(changes={"remove": "cost('b  c',_,_)"})["tco"], 50)
 
     def test_a_disguised_supplier_does_not_escape_its_cap(self):
         rows = [quote(part=p, supplier=s, global_share_cap=50 if s == "Acme" else "", unit_cost=c)
@@ -179,6 +193,33 @@ class TestIncomplete(unittest.TestCase):
         self.assertIn("NOT INCLUDED", answer)
         self.assertIn("NOT INCLUDED", cli("report", write(self, text)).stdout)
 
+    def test_a_part_left_out_on_purpose_is_not_missing(self):
+        with Solver([quote(), {"part": "q", "supplier": "s", "unit_cost": 5}]) as solver:
+            self.assertNotIn("left_out", solver.solve(changes="part=q exclude"))
+
+    def test_names_of_missing_parts_are_escaped(self):
+        page = cli("report", write(self, "part,supplier,demand,unit_cost\np,a,10,1\n<h1>q</h1>,a,,5\n")).stdout
+        self.assertNotIn("<h1>q", page)
+
+
+class TestReports(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "Windows keeps permissions elsewhere")
+    def test_a_private_report_stays_private(self):
+        path = write(self, "", ".html")
+        os.chmod(path, 0o600)
+        cli("report", SAMPLE, "-o", path)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
+    @unittest.skipIf(os.name == "nt", "no /dev on Windows")
+    def test_a_pipe_is_written_to_not_replaced(self):
+        self.assertIn("</html>", cli("report", SAMPLE, "-o", "/dev/stdout").stdout)
+
+    def test_the_command_shown_holds_no_folders(self):
+        path = write(self, "", ".html")
+        cli("report", os.path.join("examples", "sample.csv"), f"--output={path}")
+        with open(path, encoding="utf-8") as fh:
+            self.assertIn(f"p2clpfd report sample.csv --output={os.path.basename(path)}<", fh.read())
+
 
 class TestAgents(unittest.TestCase):
     def setUp(self):
@@ -229,8 +270,14 @@ class TestAgents(unittest.TestCase):
             self.assertIn("outside the folders", text)
         self.assertTrue(call("write_report", file=inside, output_path=os.path.join(tempfile.gettempdir(), "z.html"))[0])
 
+    def test_a_limit_that_names_no_folder_allows_none(self):
+        self.addCleanup(os.environ.pop, FOLDERS)
+        for value in ("", os.pathsep):
+            os.environ[FOLDERS] = value
+            self.assertIn("names no folder", call("validate_data", file=SAMPLE)[1])
+
     def test_the_server_survives_what_it_cannot_read(self):
-        lines = ["[" * 100_000, '{"id": 1, "method": "\\ud800"}', '"\ufffd"', '{"id": 2, "method": "ping"}']
+        lines = ["[" * 100_000, '{"id": %s, "method": "ping"}' % ("9" * 5000), '{"id": 1, "method": "\\ud800"}', '"\ufffd"', '{"id": 2, "method": "ping"}']
         out = cli("mcp", stdin="\n".join(lines) + "\n").stdout.splitlines()
         self.assertEqual(json.loads(out[-1]), {"jsonrpc": "2.0", "id": 2, "result": {}})
 

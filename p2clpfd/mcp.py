@@ -20,7 +20,7 @@ from typing import Any, Callable, Optional
 from . import __version__
 from .errors import P2CLPFDError
 from .model import COLUMNS
-from .safety import allowed_path, write_whole
+from .safety import allowed_path, clean_name, write_whole
 from .solver import DEFAULT_TIME_LIMIT, Solver
 from .text import fix, money, proof
 
@@ -263,10 +263,16 @@ _NO_AWARD = {
 }
 
 
+def _cleaned(names: list) -> list:
+    """Names as they were loaded, so that one copied from the file is found."""
+    return [clean_name(str(n)) for n in names]
+
+
 def _brief(award: dict, parts: Optional[list] = None) -> dict:
     """An award that fits in a conversation, with the proof in words."""
     listed = award["allocations"]
     if parts:
+        parts = _cleaned(parts)
         listed = [a for a in listed if a["part"] in set(parts)]
         missing = set(parts) - {a["part"] for a in listed}
         if missing:
@@ -366,7 +372,7 @@ def _solve_multiperiod(args: dict) -> dict:
 
 def _solve_trace(args: dict) -> dict:
     trace = _load(args).solve_trace()
-    wanted = set(args.get("parts") or trace["parts"][:MOST_PARTS])
+    wanted = set(_cleaned(args.get("parts") or []) or trace["parts"][:MOST_PARTS])
     for phase in trace["phases"]:
         phase["vars"] = [v for v in phase["vars"] if v["part"] in wanted]
     return trace
@@ -544,7 +550,7 @@ def serve() -> None:
             continue
         try:
             message = json.loads(line)
-        except (json.JSONDecodeError, RecursionError) as exc:
+        except (ValueError, RecursionError) as exc:
             answer: Optional[dict] = _reply(None, error={"code": -32700, "message": f"Parse error: {exc}"})
         else:
             answer = handle(message)

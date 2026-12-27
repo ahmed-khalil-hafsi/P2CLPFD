@@ -21,7 +21,7 @@ from math import ceil, floor
 from pathlib import Path
 from typing import Any, Optional
 
-from .errors import DataError, SolveTimeout
+from .errors import DataError, P2CLPFDError, SolveTimeout
 from .model import Event
 from .text import money, percent, units
 
@@ -61,7 +61,7 @@ def read_record(path: str) -> dict:
     found = _RECORD.search(text)
     try:
         record = json.loads(html.unescape(found.group(1)) if found else text)
-    except (json.JSONDecodeError, RecursionError):
+    except (ValueError, RecursionError):
         record = None
     if not isinstance(record, dict) or not isinstance(record.get("source"), dict) or "allocation" not in record:
         raise DataError(f"{path} holds no award to check. Give a report made with p2clpfd report, version 1.0 or later")
@@ -237,57 +237,75 @@ def verify(report: str, quotes: str, *, solve: bool = True, time_limit: Optional
 
     Returns:
         ``status`` (ok or failed) and ``checks``, each with a ``name``, a
-        ``result`` (passed, failed or skipped) and a ``message``.
+        ``result`` (passed, failed or skipped) and a ``message``. Also what
+        narrows them: ``corrections``, ``award_step`` and ``left_out``.
     """
+    record = read_record(report)
+    try:
+        return _verify(record, quotes, solve, time_limit)
+    except P2CLPFDError:
+        raise
+    except (KeyError, TypeError, AttributeError, ValueError, OverflowError) as exc:
+        raise DataError(f"the award in {report} is damaged ({type(exc).__name__}: {exc})") from None
+
+
+def _verify(record: dict, quotes: str, solve: bool, time_limit: Optional[float]) -> dict:
     from .solver import DEFAULT_TIME_LIMIT, Solver
 
-    record = read_record(report)
     award, source = record["allocation"], record["source"]
+    corrections = record.get("corrections") or []
+    step = (record.get("award_grid") or {}).get("requested")
+    # Said with the result, because each makes "every rule" and "cheapest" mean something narrower.
+    after = " after the changes listed below" if corrections else ""
     checks: list[dict] = []
 
     def add(name: str, result: str, message: str) -> None:
         checks.append({"name": name, "result": result, "message": message})
 
-    with Solver(time_limit=time_limit or DEFAULT_TIME_LIMIT) as solver:
+    with Solver(time_limit=DEFAULT_TIME_LIMIT if time_limit is None else time_limit) as solver:
         solver.load(quotes, source.get("sheet"))
         if solver.source["sha256"] == source.get("sha256"):
             add("same file", "passed", "The quote file is the one the award was made from, byte for byte.")
         else:
             add("same file", "failed", "The quote file is not the one the award was made from: its checksum differs.")
-        if record.get("corrections"):
-            solver.correct(record["corrections"])
-        try:
-            found = check(solver.event, award, record.get("award_grid"))
-        except (KeyError, TypeError, AttributeError, ValueError) as exc:
-            raise DataError(f"the award in {report} is damaged ({type(exc).__name__}: {exc})") from None
+        if corrections:
+            solver.correct(corrections)
+        found = check(solver.event, award, record.get("award_grid"))
+        missing = solver.event.without_demand()
+        if missing != award.get("left_out", []):
+            found["problems"].append(f"The report names other parts without demand than the file has: {', '.join(missing) or 'none'}.")
         if found["problems"]:
             add("rules and total", "failed", " ".join(found["problems"][:10]))
         elif found["not_checked"]:
             add("rules and total", "failed", f"These rules cannot be checked here: {', '.join(found['not_checked'])}.")
         else:
-            add("rules and total", "passed", f"The award keeps every rule in the file and adds up to {money(found['tco'])}.")
+            add("rules and total", "passed",
+                f"The award keeps every rule in the file{after} and adds up to {money(found['tco'])}.")
         if solve:
-            add("cheapest", *_solve_again(solver, award, record))
+            result, message = _solve_again(solver, award, step)
+            add("cheapest", result, message + (f" This is{after}." if after and result == "passed" else ""))
         else:
             add("cheapest", "skipped", "Not solved again, so whether a cheaper award exists was not checked.")
     return {
         "status": "failed" if any(c["result"] == "failed" for c in checks) else "ok",
         "tco": award["tco"], "generated_at": record.get("generated_at"), "version": record.get("version"),
-        "source": source, "allocations": award["allocations"], "checks": checks,
+        "source": source, "corrections": corrections, "award_step": step, "left_out": missing,
+        "allocations": award["allocations"], "checks": checks,
     }
 
 
-def _solve_again(solver: Any, award: dict, record: dict) -> tuple[str, str]:
-    solver.set_award_grid((record.get("award_grid") or {}).get("requested"))
+def _solve_again(solver: Any, award: dict, step: Any) -> tuple[str, str]:
+    solver.set_award_grid(step)
     try:
         again = solver.solve()
     except SolveTimeout:
         return "skipped", "Solving again ran out of time. Allow more with --time-limit."
     if again is None:
         return "failed", "Solving again finds that no award is possible."
+    within = f" in steps of {percent(step)}" if step else ""
     gap = again["tco"] - award["tco"]
     if abs(gap) <= abs(award["tco"]) * 1e-12:
-        return "passed", ("Solved again: no cheaper award exists." if again["optimal"]
+        return "passed", (f"Solved again: no cheaper award exists{within}." if again["optimal"]
                           else "Solved again to the same cost, without proof that nothing is cheaper.")
     if gap > 0:
         if not again["optimal"]:

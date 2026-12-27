@@ -19,7 +19,7 @@ from typing import Any, Iterable, Optional
 from xml.etree import ElementTree
 
 from .errors import DataError
-from .safety import MOST_BYTES, MOST_COLUMNS
+from .safety import MOST_BYTES, MOST_CELLS, MOST_COLUMNS
 
 
 @dataclass
@@ -92,7 +92,7 @@ def from_text(text: str, source: str = "data") -> Table:
 def from_json(text: str, source: str = "data") -> Table:
     try:
         data = json.loads(text)
-    except json.JSONDecodeError as exc:
+    except ValueError as exc:
         raise DataError(f"{source} is not valid JSON: {exc}") from None
     except RecursionError:
         raise DataError(f"{source} is nested too deeply to be a list of quotes") from None
@@ -184,12 +184,16 @@ def _read_xlsx(file: Path, sheet: Optional[str]) -> Table:
         root = _xml(book, target)
 
     lines = []
+    built = 0
     for row in root.iterfind(".//m:sheetData/m:row", _NS):
         cells: list[str] = []
         for cell in row.iterfind("m:c", _NS):
             column = _column_index(cell.get("r", ""), len(cells))
             cells += [""] * (column - len(cells))
             cells.append(_xlsx_value(cell, shared, percent, file.name))
+        built += len(cells)
+        if built > MOST_CELLS:
+            raise DataError(f"{file.name} spreads over more than {MOST_CELLS:,} cells. Save only the quotes, or save it as .csv.")
         lines.append((int(row.get("r", len(lines) + 1)), cells))
     return _tabulate(lines, f"{file.name} [{title}]", "row", strict=False)
 
@@ -242,7 +246,7 @@ def _pick_sheet(book: zipfile.ZipFile, wanted: Optional[str]) -> tuple[str, str]
 def _shared_strings(book: zipfile.ZipFile) -> list[str]:
     root = _xml(book, "xl/sharedStrings.xml")
     return [
-        "".join(t.text or "" for t in _text_runs(item))
+        "".join(t.text or "" for t in _text_runs(item)).strip()
         for item in root.iterfind("m:si", _NS)
     ]
 

@@ -112,6 +112,11 @@ _RULES = {
         "A 70% ceiling on part1's 250 units caps supplier2 at 175, and the "
         "remaining 75 go elsewhere even at a higher price.",
     ),
+    "min_award": (
+        "smallest award on this part",
+        "Whoever is awarded any of this part gets at least this share of it, so a second source is a real one.",
+        "At 20% on part1's 250 units, no supplier can be given fewer than 50 of them.",
+    ),
     "min_suppliers": (
         "minimum suppliers per part",
         "How many different suppliers this part has to be split across. "

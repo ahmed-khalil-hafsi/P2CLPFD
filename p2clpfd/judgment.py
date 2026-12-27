@@ -29,6 +29,7 @@ MATERIAL_SAVING = 0.005       # a rule worth less than 0.5% of the total is nois
 LARGE_SAVING = 0.02           # a rule worth over 2% leads the agenda
 CLOSE_QUOTE = 5.0             # % a losing quote is over before it stops being close
 TOKEN_SHARE = 0.02            # an award under 2% of a part is a token one
+MOST_DOUBTS = 6               # warnings about the data said one by one
 MOST_LEVERS = 5               # an agenda longer than this is not an agenda
 
 
@@ -53,20 +54,30 @@ _SEVERITY_ORDER = {"critical": 0, "warning": 1, "opportunity": 2, "info": 3}
 
 def assess_data_quality(validation: dict) -> list[Finding]:
     """Is the input fit to decide on? An error outranks everything else."""
+    issues = validation.get("issues", [])
     findings = []
-    for severity, kind, lead in (
-        ("error", "data_unfit", "Fix the data before trusting this result"),
-        ("warning", "data_suspect", "Something in the data looks unintended"),
-    ):
-        issues = [i for i in validation.get("issues", []) if i.get("severity") == severity]
-        if issues:
-            more = f" ({len(issues) - 1} more like it)" if len(issues) > 1 else ""
-            findings.append(Finding(
-                kind=kind,
-                severity="critical" if severity == "error" else "warning",
-                say_to_user=f"{lead}: {issues[0]['message']}{more}",
-                detail={f"{severity}s": issues},
-            ))
+    errors = [i for i in issues if i.get("severity") == "error"]
+    if errors:
+        more = f" ({len(errors) - 1} more like it)" if len(errors) > 1 else ""
+        findings.append(Finding(
+            kind="data_unfit", severity="critical",
+            say_to_user=f"Fix the data before trusting this result: {errors[0]['message']}{more}",
+            detail={"errors": errors},
+        ))
+    # Each doubt is a different question to the user, so each is said.
+    suspect = sorted((i for i in issues if i.get("severity") == "warning"),
+                     key=lambda i: i.get("kind") != "unread_sheet")
+    for issue in suspect[:MOST_DOUBTS]:
+        findings.append(Finding(
+            kind="data_suspect", severity="warning",
+            say_to_user=f"Check the data: {issue['message']}", detail={"warnings": [issue]},
+        ))
+    if len(suspect) > MOST_DOUBTS:
+        findings.append(Finding(
+            kind="data_suspect", severity="warning",
+            say_to_user=f"The data check has {len(suspect) - MOST_DOUBTS} more warnings.",
+            detail={"warnings": suspect[MOST_DOUBTS:]},
+        ))
     return findings
 
 

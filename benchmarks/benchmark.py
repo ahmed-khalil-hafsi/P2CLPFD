@@ -47,11 +47,14 @@ def event(seed: int, parts: int, suppliers: int, rules: dict) -> list[dict]:
         demand = rng.randint(*rules.get("demand", (100, 5000)))
         price = rng.randint(20, 500)
         dual = chance("dual")
+        least_pct = rng.choice([7, 20, 33]) if chance("min_award") else 0
         for s in names:
             row = {"part": f"p{p}", "supplier": s, "demand": demand,
                    "unit_cost": max(1, round(price * level[s] * rng.uniform(0.85, 1.15)))}
             if dual:
                 row["min_suppliers"] = 2
+            if least_pct:
+                row["min_award_pct"] = least_pct
             if rng.random() < 0.4:
                 row["capacity"] = rng.randint(demand // 3, demand)
             if chance("moq"):
@@ -89,7 +92,8 @@ def highs(rows: list[dict], limit: float) -> tuple[str, float, float]:
         by_supplier.setdefault(r["supplier"], []).append(i)
         d = r["demand"]
         most = min(d, r.get("capacity", d), r.get("share_max", 100) * d // 100)
-        least = max(1, r.get("moq", 1), -(-r.get("share_min", 0) * d // 100))
+        least = max(1, r.get("moq", 1), -(-r.get("share_min", 0) * d // 100),
+                    -(-r.get("min_award_pct", 0) * d // 100))
         constrain([(i, 1), (n + i, -most)], -np.inf, 0)
         constrain([(i, 1), (n + i, -least)], 0, np.inf)
         if r.get("share_min"):
@@ -138,7 +142,7 @@ def compare_random(solver: Solver, count: int) -> int:
         rng = random.Random(seed)
         rules = {k: rng.choice(v) for k, v in {
             "cap": [0, 0, 25, 30, 40, 55], "moq": [0, 0.5, 1], "fixed": [0, 0.5, 1], "dual": [0, 0.5, 1],
-            "share_max": [0, 0.3], "share_min": [0, 0.1], "demand": [(3, 12), (20, 400), (1000, 90000)]}.items()}
+            "share_max": [0, 0.3], "share_min": [0, 0.1], "min_award": [0, 0.4], "demand": [(3, 12), (20, 400), (1000, 90000)]}.items()}
         rows = event(seed, rng.randint(1, 8), rng.randint(2, 6), rules)
         a, b = ours(solver, rows, 10), highs(rows, 15)
         feasible += b[0] == "optimal"

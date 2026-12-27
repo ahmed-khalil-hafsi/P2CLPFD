@@ -149,6 +149,40 @@ class TestTools(unittest.TestCase):
         trace = answer("solve_trace", file=SAMPLE, parts=["part1"])
         self.assertEqual({v["part"] for p in trace["phases"] for v in p["vars"]}, {"part1"})
 
+    def test_corrections_and_warnings_travel_with_every_answer(self):
+        text = "part,supplier,demand,unit_cost\na,Acme GmbH,10,4\nb,ACME,10,4\na,Zed,10,5\nb,Zed,10,500\n"
+        raw = answer("solve_allocation", csv_text=text)
+        self.assertEqual(len(raw["data_warnings"]), 2)
+        self.assertIn("as it was read", answer("get_advice", csv_text=text)["proof"])
+        fixes = [{"supplier": "Acme GmbH", "rename": "ACME"}, {"supplier": "Zed", "part": "b", "unit_cost": 5},
+                 {"global_share_cap": 60}]
+        fixed = answer("solve_allocation", csv_text=text, corrections=fixes)
+        self.assertEqual(fixed["tco"], 12 * 4 + 8 * 5)
+        self.assertNotIn("data_warnings", fixed)
+        self.assertEqual(answer("get_advice", csv_text=text, corrections=fixes)["tco"], 88)
+        self.assertTrue(call("get_advice", csv_text=text, corrections=[{"supplier": "Nope", "rename": "x"}])["isError"])
+
+    def test_what_if_says_what_not_reacting_costs(self):
+        rows = [{"part": "p", "supplier": "a", "demand": 10, "unit_cost": 4},
+                {"part": "p", "supplier": "b", "demand": 10, "unit_cost": 5}]
+        report = answer("compare_scenarios", rows=rows, scenarios=[
+            {"name": "a +50%", "changes": [{"supplier": "a", "unit_cost": "+50%"}]},
+            {"name": "no a", "changes": [{"supplier": "a", "exclude": True}]},
+            {"name": "nobody", "changes": [{"supplier": "a", "capacity": 1}, {"supplier": "b", "capacity": 1}]}])
+        _, dearer, without, nobody = report["results"]
+        self.assertEqual((dearer["tco"], dearer["kept_award_tco"]), (50, 60))
+        self.assertEqual((without["tco"], without["kept_award_tco"]), (50, None))
+        self.assertIn("diagnose", nobody["next"])
+        self.assertEqual(dearer["suppliers"][0], {"supplier": "b", "units": 10, "units_pct": 100, "spend": 50,
+                                                  "spend_pct": 100})
+
+    def test_a_winning_price_that_is_a_rivals_quote_is_marked(self):
+        rows = [{"part": "p", "supplier": "a", "demand": 10, "unit_cost": 4},
+                {"part": "p", "supplier": "b", "demand": 10, "unit_cost": 5}]
+        reply = answer("explain_supplier", rows=rows, supplier="b", part="p")
+        self.assertEqual((reply["would_win_qty"], reply["would_win_at"]), (10, 3.99))
+        self.assertEqual(reply["same_as_quote_of"], ["a"])
+
     def test_write_report_will_not_overwrite_unasked(self):
         with tempfile.TemporaryDirectory() as folder:
             path = os.path.join(folder, "award.html")

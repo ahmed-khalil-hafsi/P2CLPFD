@@ -27,6 +27,7 @@ on all of them, but two different values are an error.
 | max_suppliers | the part | Split the part across at most this many suppliers. |  |
 | dual_source | the part | yes means at least two suppliers. | dual_sourcing |
 | max_lead_time | the part | Suppliers slower than this are out. |  |
+| min_award_pct | the part | Whoever is awarded any of the part gets at least this % of it. With min_suppliers 2, it makes the second source a real one. | min_split_pct |
 | share_increment | the part | Award in steps of this % of demand. Must divide 100. | award_step |
 | required_certs | the part | Certificates a supplier must hold, separated by semicolons. | required_certifications |
 | holding_cost | the part | Cost of carrying one unit into the next period. |  |
@@ -67,8 +68,9 @@ with Solver("quotes.csv", time_limit=60) as s:   # or Solver(rows), or s.load_te
 | `why(supplier, part, share_pct=, qty=)` | `awarded`, the `winning_quote`, and the `extra_cost` of giving them more. |
 | `targets(supplier=None, part=None, limit=25)` | The winning quote for every losing one. |
 | `sensitivity(step=None)` | `negotiation_levers`: what each rule costs, largest first. |
-| `compare_scenarios(list)` | `results` and `deltas` against the first scenario. |
-| `diagnose()` | When nothing is possible: each single change that would be `enough`. |
+| `compare_scenarios(list, keep_award=True)` | `results` and `deltas` against the first scenario, and what its award would cost in each. |
+| `diagnose()` | When nothing is possible: each single change that would be `enough`, and the total it leads to. |
+| `correct(changes)` | Fixes the data or adds rules, in the form below, before anything is asked. |
 | `validate()`, `rules()` | Problems in the data, and the rules as they were read. |
 | `advise()`, `assess()` | The verdict and findings, and everything they are based on. |
 | `solve_multiperiod()` | A plan per period, with stock carried. |
@@ -92,6 +94,8 @@ supplier, or the supplier to change a rule of the part.
 | `{"part": "ABC", "supplier": "TI", "capacity": 500}` | `part=ABC supplier=TI capacity=500` | Set a value |
 | `{"supplier": "TI", "global_share_cap": null}` | `supplier=TI global_share_cap=none` | Lift a rule |
 | `{"supplier": "TI", "exclude": true}` | `supplier=TI exclude` | Leave a supplier out |
+| `{"supplier": "TI Inc", "rename": "TI"}` | `supplier='TI Inc' rename=TI` | Join two spellings of one supplier |
+| `{"global_share_cap": 40}` | `global_share_cap=40` | Set a supplier's rule for all of them |
 | `{"part": "ABC", "supplier": "New", "unit_cost": 4}` | `part=ABC supplier=New unit_cost=4` | Add a quote |
 
 `+10%` on a column that is itself a percentage adds ten points. Separate typed changes with `;`. On the command line,

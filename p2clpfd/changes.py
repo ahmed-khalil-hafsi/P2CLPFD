@@ -8,7 +8,10 @@ A change names who it applies to and sets columns, exactly as a row would:
     {"part": "ABC", "dual_source": false}
     {"supplier": "TI", "exclude": true}
 
-``None`` (or "none") lifts a rule. "+10%" moves the current value; on a column
+    {"supplier": "TI Inc", "rename": "TI"}
+
+A rule on suppliers with no supplier named applies to all of them:
+``{"global_share_cap": 40}``. ``None`` (or "none") lifts a rule. "+10%" moves the current value; on a column
 that is itself a percentage it adds ten points. The same change can be typed
 as ``supplier=TI part=ABC unit_cost=+10%``.
 
@@ -92,6 +95,9 @@ def parse_text(text: str) -> list[dict]:
 def _apply_one(event: Event, change: dict) -> None:
     fields: dict[str, Any] = {}
     exclude = False
+    if "rename" in change:
+        _rename(event, change)
+        return
     for name, value in change.items():
         if name == "exclude":
             exclude = parse_flag(value)
@@ -113,6 +119,16 @@ def _apply_one(event: Event, change: dict) -> None:
     # A supplier's region has to be known before the region's rates.
     for column in sorted(fields, key=lambda c: COLUMNS[c].scope in ("region", "route")):
         _set(event, column, fields[column], supplier, part)
+
+
+def _rename(event: Event, change: dict) -> None:
+    who = [w for w in _WHO if change.get(w) is not None]
+    new = str(change["rename"] or "").strip()
+    if len(who) != 1 or len(change) != 2 or not new:
+        raise DataError(f'{change!r} is not a rename. Example: {{"supplier": "TI Inc", "rename": "TI"}}')
+    old = _known(event, who[0], change[who[0]], {})
+    if old != new:
+        event.rename(who[0], old, new)
 
 
 def parse_flag(value: Any) -> bool:
@@ -163,7 +179,9 @@ def _targets(event: Event, column: str, supplier: Optional[str], part: Optional[
         if part:
             raise DataError(f"{column} applies to a supplier across all parts. Leave the part out")
         if not supplier:
-            raise DataError(f"{column} needs a supplier")
+            if scope != "supplier" or column in ("region", "route"):
+                raise DataError(f"{column} needs a supplier")
+            return [(s, None) for s in event.suppliers if event.quotes(s)]
         if scope == "region" and ("region", supplier) not in event.facts:
             event.facts[("region", supplier)] = supplier
         if scope == "route" and ("supplier_route", supplier) not in event.facts:

@@ -20,7 +20,7 @@ from typing import Any, Optional, Union
 from . import changes as _changes
 from .engine import Engine
 from .errors import DataError, SolveTimeout
-from .model import Event, event_from_table
+from .model import Event, doubts, event_from_table
 from .sheet import from_rows, from_text, read
 
 #: Seconds one question may take before it answers with its best so far.
@@ -99,6 +99,27 @@ class Solver:
             "quotes": len(event.quotes()),
             "notes": [n["message"] for n in event.notes],
         }
+
+    def correct(self, changes: Changes) -> dict:
+        """
+        Fix the loaded data, or add rules to it, before asking anything.
+
+        Takes the same changes as a what-if, but they become the event as it
+        is: every later answer builds on them, and what-ifs compare with them.
+
+        Returns:
+            What was loaded, as the load methods do.
+
+        Raises:
+            DataError: a change is malformed or names something unknown.
+        """
+        event = _changes.apply(self._event, changes)
+        for i, note in enumerate(event.notes):
+            if note["kind"] in ("unread_sheet", "price_basis", "supplier_columns"):
+                # Someone has acted on the file since. What it says still
+                # matters, but it is a thing to check and no longer an alarm.
+                event.notes[i] = {**note, "severity": "info"}
+        return self._take(event)
 
     def _send(self) -> None:
         rows = self._event.rows()
@@ -196,7 +217,8 @@ class Solver:
 
     # ── what if ──
 
-    def compare_scenarios(self, scenarios: Union[list, dict], *, time_limit: Optional[float] = None) -> dict:
+    def compare_scenarios(self, scenarios: Union[list, dict], *, keep_award: bool = False,
+                          time_limit: Optional[float] = None) -> dict:
         """
         Price several what-ifs side by side.
 
@@ -204,18 +226,23 @@ class Solver:
             scenarios: ``[{"name": ..., "changes": [...]}, ...]``. The first
                 is what the others are measured against, so start with one
                 that changes nothing. See :mod:`p2clpfd.changes`.
+            keep_award: also price leaving the first scenario's award as it
+                is in each of the others.
 
         Returns:
             ``results`` (name, status, tco, and the award) and ``deltas``
-            (name, delta, pct) against the first.
+            (name, delta, pct) against the first. With `keep_award`, each
+            later result has ``kept_award_tco``, None when that award is no
+            longer allowed.
         """
         wanted = _changes.scenarios(scenarios)
-        batch, idle = [], set()
+        batch, idle, events = [], set(), []
         for item in wanted:
             try:
                 after = _changes.apply(self._event, item["changes"])
             except DataError as exc:
                 raise DataError(f"scenario {item['name']!r}: {exc}") from None
+            events.append(after)
             edits = self._event.edits_to(after)
             if item["changes"] and not edits:
                 idle.add(item["name"])
@@ -232,6 +259,8 @@ class Solver:
             if item["name"] in idle:
                 row["note"] = "These changes match what the event already says, so nothing moved."
             results.append(row)
+        if keep_award and results[0]["status"] == "ok":
+            self._price_kept(results, events, limit)
         base = results[0]["tco"]
         deltas = [
             {"name": r["name"], "delta": _tidy(r["tco"] - base),
@@ -239,6 +268,23 @@ class Solver:
             for r in results[1:] if r["tco"] is not None and base is not None
         ]
         return {"results": results, "deltas": deltas}
+
+    def _price_kept(self, results: list[dict], events: list[Event], limit: float) -> None:
+        held = {
+            (s["supplier"], a["part"]): s["qty"]
+            for a in results[0]["allocations"] for s in a["suppliers"] if s["qty"]
+        }
+        batch = []
+        for row, event in zip(results[1:], events[1:]):
+            row["kept_award_tco"] = None
+            fixed = _held_to(event, held)
+            if fixed is not None:
+                batch.append({"name": row["name"], "patch": self._event.edits_to(fixed)})
+        if not batch:
+            return
+        answers = {a["name"]: a for a in self._engine.ask("scenarios", limit, scenarios=batch)["results"]}
+        for row in results[1:]:
+            row["kept_award_tco"] = answers.get(row["name"], {}).get("tco")
 
     # ── where the money is ──
 
@@ -301,6 +347,36 @@ class Solver:
         ppm = None if share_pct is None else Fraction(str(share_pct)) * 10_000
         return self._ask("why", None, time_limit, share=ppm, qty=qty, **self._named(supplier, part))
 
+    def at_winning_quote(self, supplier: str, part: str, winning_quote: float) -> dict:
+        """
+        What a losing supplier would win just below their winning quote.
+
+        Returns:
+            ``would_win_qty`` at ``would_win_at``, and ``same_as_quote_of``,
+            the rivals whose quote the winning price gives away. Empty for a
+            quote with price breaks.
+        """
+        who = self._named(supplier, part)
+        key = ("cost", who["supplier"], who["part"])
+        if key not in self._event.facts:
+            return {}
+        target = Fraction(str(winning_quote))
+        # One step of the finest price in the event, and at least a cent's hundredth.
+        ask = target - Fraction(1, max(self._event.money_scale(), 100))
+        if ask <= 0:
+            return {}
+        award = self.solve(changes={**who, "unit_cost": str(float(ask))})
+        won = next((s["qty"] for a in (award or {}).get("allocations", []) if a["part"] == who["part"]
+                    for s in a["suppliers"] if s["supplier"] == who["supplier"]), 0)
+        rivals = sorted(k[1] for k, v in self._event.facts.items()
+                        if k[0] == "cost" and k[2] == key[2] and k[1] != key[1] and v == target)
+        out: dict = {"would_win_qty": won, "would_win_at": float(ask)}
+        if rivals:
+            out["same_as_quote_of"] = rivals
+            out["keep_private"] = (f"The winning price is what {' and '.join(rivals)} quoted. Telling {who['supplier']} "
+                                   f"the figure gives a competitor's price away.")
+        return out
+
     def diagnose(self, *, time_limit: Optional[float] = None) -> dict:
         """
         Why no award is possible, and the smallest changes that make one.
@@ -309,9 +385,15 @@ class Solver:
             ``status``: feasible, parts_blocked (with ``parts``, each with its
             own ``fixes``) or portfolio_blocked (with ``fixes``). Each fix is
             enough on its own: ``enough`` is the nearest limit that works, or
-            None when the rule has to go.
+            None when the rule has to go. Fixes to a conflict across parts
+            also have ``tco``, the cost of the award each one allows, and come
+            cheapest first. ``complete`` is False when time ran out before
+            every rule was tried.
         """
-        return self._ask("diagnose", None, time_limit)
+        answer = self._ask("diagnose", None, time_limit)
+        if "fixes" in answer:
+            answer["fixes"].sort(key=lambda f: f.get("tco", float("inf")))
+        return answer
 
     # ── the data ──
 
@@ -326,13 +408,17 @@ class Solver:
         """
         report = self._ask("validate")
         report.pop("seconds", None)
-        issues = [*self._event.notes, *report["issues"]]
+        issues = [*self._event.notes, *doubts(self._event), *report["issues"]]
         status = report["status"]
         return {
             "status": "warning" if status == "ok" and any(n["severity"] == "warning" for n in issues) else status,
             "issue_count": len(issues),
             "issues": issues,
         }
+
+    def data_warnings(self) -> list[str]:
+        """What :meth:`validate` would doubt about how the data was read, without asking the engine."""
+        return [i["message"] for i in [*self._event.notes, *doubts(self._event)] if i["severity"] == "warning"]
 
     def rules(self) -> dict:
         """The event read back, with defaults filled in and landed costs computed."""
@@ -404,6 +490,24 @@ def _tidy(value: float) -> Any:
     """Differences of decimals pick up noise in the last places."""
     value = round(value, 6)
     return int(value) if value == int(value) else value
+
+
+def _held_to(event: Event, held: dict) -> Optional[Event]:
+    """The event with only this award left to choose, or None when its own quotes or promises rule it out."""
+    fixed = event.copy()
+    for supplier, part in event.quotes():
+        qty = held.get((supplier, part))
+        if qty is None:
+            if event.facts.get(("share_min", part, supplier), 0) > 0:
+                return None  # they were promised a place this award does not give them
+            fixed.drop(supplier, part)
+        elif event.facts.get(("capacity", supplier, part), qty) < qty:
+            return None
+        else:
+            fixed.facts[("capacity", supplier, part)] = Fraction(qty)
+    # A part nobody was awarded, or whose demand moved, no longer adds up,
+    # and the engine then reports it as impossible.
+    return fixed
 
 
 def _award(answer: dict) -> Optional[dict]:

@@ -41,6 +41,7 @@ million of the whole (5% = 50000), so 33.3% is exact too.
     min_suppliers/2,      % Part, N
     dual_source/1,        % Part
     max_suppliers/2,      % Part, N
+    min_award/2,          % Part, Ppm of demand, for whoever is awarded any
     share_increment/2,    % Part, Ppm
     default_increment/1,  % Ppm
     global_capacity/2,    % Supplier, Units
@@ -70,7 +71,7 @@ million of the whole (5% = 50000), so 33.3% is exact too.
 fact(F) :-
     member(N/A, [demand/2, cost/3, tier/4, capacity/3, moq/3, share_min/3,
         share_max/3, at_least/3, fixed_cost/3, min_suppliers/2, dual_source/1,
-        max_suppliers/2, share_increment/2, default_increment/1,
+        max_suppliers/2, min_award/2, share_increment/2, default_increment/1,
         global_capacity/2, max_global_share/2, noncost_adjustment/2, region/2,
         fx_rate/2, logistics_cost/2, rebate/3, supplier_route/2,
         route_capacity/2, max_route_share/2, otif/2, min_otif/1, lead_time/3,
@@ -169,6 +170,7 @@ qty_bounds(S, P, D, Lo, Hi) :-
 
 lower(S, P, _, Q) :- moq(S, P, Q).
 lower(S, P, D, Q) :- share_min(P, S, Ppm), Q is -((-Ppm*D) div 1000000).
+lower(_, P, D, Q) :- min_award(P, Ppm), Q is -((-Ppm*D) div 1000000).
 lower(S, P, _, Q) :- at_least(P, S, Q).
 upper(S, P, _, Q) :- capacity(S, P, Q).
 upper(S, P, D, Q) :- share_max(P, S, Ppm), Q is (Ppm*D) // 1000000.

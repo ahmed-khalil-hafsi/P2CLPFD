@@ -158,7 +158,7 @@ class TestSetup(unittest.TestCase):
             self.assertIn("already exists", cli("sample", path, expect=BAD_INPUT).stderr)
 
     def test_a_missing_swi_prolog_says_how_to_get_it(self):
-        nowhere = dict.fromkeys(("PATH", "ProgramFiles", "ProgramFiles(x86)"), "/nonexistent")
+        nowhere = dict.fromkeys(("PATH", "PROGRAMFILES", "PROGRAMFILES(X86)"), "/nonexistent")
         err = cli("solve", TINY, env={**nowhere, "P2CLPFD_SWIPL": ""}, expect=BAD_INPUT).stderr
         self.assertIn("brew install swi-prolog", err)
         self.assertNotIn("Traceback", err)

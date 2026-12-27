@@ -97,6 +97,8 @@ class TestReading(SolverCase):
         self.tco(f"{HEAD},Comments\na,x,5,4,price per 100 pcs\na,y,5,4,valid until May\n")
         self.assertIn("x on a", self.issue("price_basis"))
         self.assertIn("'valid until May'", self.issue("remarks"))
+        self.tco("Item No,Annual Qty,A Corp,B Corp,Remarks\np,5,4,5,B is per 100 pcs\n")
+        self.assertIn("Line 2 (p) has", self.issue("price_basis"))
 
     def test_corrections_become_the_event(self):
         self.tco(f"{HEAD}\na,TI,5,4\nb,TI Inc,5,4\nb,CNS,5,6\na,CNS,5,6\n")

@@ -104,7 +104,9 @@ def assess_infeasibility(validation: dict, diagnosis: Optional[dict] = None) -> 
             reason = (f"{listed(names, 5)}{f' and {hidden} more' if hidden else ''} cannot be sourced under "
                       f"{'its' if diagnosis['blocked_parts'] == 1 else 'their'} own rules.")
         ways = [fix(f) for f in parts[0]["fixes"]]
-        if diagnosis["blocked_parts"] > 1 and ways:
+        if diagnosis.get("fixes_for_all"):
+            ways = [fix(f) for f in diagnosis["fixes_for_all"]]
+        elif diagnosis["blocked_parts"] > 1 and ways:
             reason += f" Taking {names[0]} first."
     elif diagnosis.get("status") == "portfolio_blocked":
         reason = reason or "Every part can be sourced alone, but the limits across parts cannot all hold."

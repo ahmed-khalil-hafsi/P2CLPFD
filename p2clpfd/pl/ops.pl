@@ -409,7 +409,8 @@ unq(J, V) :- ( is_dict(J) -> get_dict('$q', J, [N,D]), V is N rdiv D ; V = J ).
 %% ------------------------------------------------------------------ %%
 
 %! diagnose(+DL, -Res)
-%  Parts that fail on their own rules are explained part by part. If every
+%  Parts that fail on their own rules are explained part by part, with any
+%  rule on the whole event that would free all of them at once. If every
 %  part works alone, the conflict is in the rules that span parts. A rule
 %  is a fix if removing just that rule makes an award possible; then find
 %  how little it has to move, and across parts also what the award then
@@ -427,7 +428,8 @@ diagnose(DL, Res) :-
                   fixes(P, [parts([P]),deadline(DL)], DL, Fs) ),
                 Blocked) )),
     (   Bad \== []
-    ->  Res = _{status:parts_blocked, blocked_parts:NB, parts:Blocked}
+    ->  fixes(null, [deadline(DL)], DL, Whole),
+        Res = _{status:parts_blocked, blocked_parts:NB, parts:Blocked, fixes_for_all:Whole}
     ;   solvable([deadline(DL)])
     ->  Res = _{status:feasible}
     ;   fixes(null, [deadline(DL)], DL, Fs0),

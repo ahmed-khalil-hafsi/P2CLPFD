@@ -383,7 +383,7 @@ class Solver:
 
         Returns:
             ``status``: feasible, parts_blocked (with ``parts``, each with its
-            own ``fixes``) or portfolio_blocked (with ``fixes``). Each fix is
+            own ``fixes``, and ``fixes_for_all``, which free all of them) or portfolio_blocked (with ``fixes``). Each fix is
             enough on its own: ``enough`` is the nearest limit that works, or
             None when the rule has to go. Fixes to a conflict across parts
             also have ``tco``, the cost of the award each one allows, and come
@@ -391,8 +391,9 @@ class Solver:
             every rule was tried.
         """
         answer = self._ask("diagnose", None, time_limit)
-        if "fixes" in answer:
-            answer["fixes"].sort(key=lambda f: f.get("tco", float("inf")))
+        for fixes in (answer.get("fixes"), answer.get("fixes_for_all")):
+            if fixes:
+                fixes.sort(key=lambda f: f.get("tco", float("inf")))
         return answer
 
     # ── the data ──

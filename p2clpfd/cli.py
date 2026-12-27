@@ -231,6 +231,9 @@ def _render_diagnosis(report: dict) -> str:
             out += [f"  - {fix(f)}" + (f", for a total of {money(f['tco'])}" if "tco" in f else "") for f in fixes]
         else:
             out.append("No single change is enough: more than one rule has to give.")
+    if report.get("fixes_for_all"):
+        out.append("\nFor the whole event, any one of these is enough:")
+        out += [f"  - {fix(f)}, for a total of {money(f['tco'])}" for f in report["fixes_for_all"]]
     hidden = report.get("blocked_parts", 0) - len(report.get("parts", []))
     if hidden > 0:
         out.append(f"\n{hidden} more parts are blocked too.")

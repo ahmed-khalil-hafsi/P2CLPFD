@@ -40,7 +40,9 @@ COLUMNS: dict[str, Column] = {
     "supplier": Column("key", "name", "Supplier making the quote.",
                        ("vendor", "bidder", "manufacturer", "supplier_name", "vendor_name")),
     "demand": Column("part", "units", "Units of this part to buy. Repeat it on each of the part's rows, or fill it once.",
-                     ("quantity", "qty", "volume", "annual_volume", "annual_demand", "eau")),
+                     ("quantity", "qty", "volume", "annual_volume", "annual_demand", "annual_qty", "annual_quantity",
+                      "yearly_volume", "yearly_qty", "yearly_quantity", "total_qty", "total_quantity", "required_qty",
+                      "required_quantity", "order_qty", "order_quantity", "forecast", "eau")),
     "unit_cost": Column("pair", "money", "Quoted unit price. Decimals are fine.",
                         ("price", "unit_price", "cost", "quote", "bid", "quoted_price", "price_per_unit")),
     "tier_from": Column("pair", "units", "This row's price applies from this many units. Use one row per price break.",
@@ -50,7 +52,7 @@ COLUMNS: dict[str, Column] = {
     "capacity": Column("pair", "units", "Most this supplier can deliver of this part.",
                        ("max_qty", "max_quantity", "max_capacity", "annual_capacity")),
     "moq": Column("pair", "units", "Minimum order. The supplier gets nothing or at least this much.",
-                  ("min_order", "minimum_order", "min_order_qty", "min_order_quantity",
+                  ("min_order", "minimum_order", "min_order_qty", "min_order_quantity", "min_qty",
                    "minimum_order_qty", "minimum_order_quantity")),
     "share_min": Column("pair", "pct", "Least % of the part this supplier must win. Above 0 it guarantees them a place.",
                         ("min_share",)),
@@ -511,15 +513,16 @@ _BASIS = re.compile(r"\b(per|pro|für|par|pour)\s+\d[\d.,]*|/\s*\d{2,}|\bper\s+(
 def _note_remarks(table: Table, event: Event, heading: str) -> None:
     """What the comments say. The solver cannot act on them, but a reader can."""
     said: dict[str, int] = {}
-    whose: dict[int, str] = {}
+    whose: dict[int, list[str]] = {}
     for line, cells in table.rows:
         if cells.get(heading, "").strip():
             said.setdefault(cells[heading].strip(), line)
-            whose[line] = " on ".join(filter(None, (
-                next((t.strip() for h, t in cells.items() if canonical(h) == who), "") for who in ("supplier", "part"))))
+            named = [next((t.strip() for h, t in cells.items() if canonical(h) == who), "") for who in ("supplier", "part")]
+            # With a column per supplier, one remark is about the whole line.
+            whose[line] = named if whose.get(line, named) == named else ["", named[1]]
     basis = {text: line for text, line in said.items() if _BASIS.search(text)}
     for text, line in list(basis.items())[:5]:
-        event.note(f"{table.row_word.capitalize()} {line} ({whose[line]}) has the remark {text!r}. It was not applied: "
+        event.note(f"{table.row_word.capitalize()} {line} ({' on '.join(filter(None, whose[line]))}) has the remark {text!r}. It was not applied: "
                    f"if it changes the price, correct the price.", kind="price_basis")
     rest = [f"{text!r} ({table.row_word} {line})" for text, line in said.items() if text not in basis]
     if rest:
@@ -561,6 +564,9 @@ def _match_headings(table: Table, event: Event) -> dict[str, str]:
             event.note(f"The column {heading!r} was ignored because {taken[column]!r} already gives {column}.")
         else:
             names[heading], taken[column] = column, heading
+    if "demand" not in taken:
+        event.note("No column says how many units of each part to buy, so nothing can be awarded. "
+                   "Name it demand or quantity.")
     missing = [c for c in ("part", "supplier") if c not in taken]
     if missing:
         raise DataError(

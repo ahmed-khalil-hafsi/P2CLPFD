@@ -242,6 +242,10 @@ class TestAgainstBruteForce(unittest.TestCase):
             rows = [{**r, "lead_time": rng.randint(10, 60), "max_lead_time": 40} for r in random_event(rng)]
             self.solver.load_rows(rows)
             report = self.solver.diagnose()
+            for fix in report.get("fixes_for_all", []):
+                if fix["constraint"] == "max_lead_time":
+                    fixed = self.solver.solve(changes=[{"max_lead_time": fix["enough"]}])
+                    self.assertAlmostEqual(fixed["tco"], fix["tco"], places=6)
             if report["status"] != "portfolio_blocked":
                 continue
             self.assertTrue(report["complete"])

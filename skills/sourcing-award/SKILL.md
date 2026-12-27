@@ -73,4 +73,6 @@ re-awarding. Say first if the file shows the old price is still valid.
 - A token second source. "At least two suppliers" is met by one unit to the second. If advice flags it, suggest
   `min_award_pct` and price it with `compare_scenarios`.
 - A winning price is where a supplier starts to win with everything else unchanged. `would_win_qty` says how much.
+- When `diagnose` says parts are blocked, each one needs a fix. Try `fixes_for_all` first, then exceptions for only the
+  blocked parts: add them to `corrections` and call it again. The exceptions are often cheaper for the user to accept.
 - Changing a rule is the user's decision. Price the options and let them choose.

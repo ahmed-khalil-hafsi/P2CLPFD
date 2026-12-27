@@ -392,7 +392,11 @@ def _shares(award: dict) -> list[dict]:
 
 def _diagnose(args: dict) -> dict:
     report = _load(args).diagnose()
-    groups = report.get("parts") or ([report] if "fixes" in report else [])
+    groups = list(report.get("parts") or ([report] if "fixes" in report else []))
+    if "fixes_for_all" in report:
+        groups.append({"fixes": report["fixes_for_all"]})
+        report["next"] = ("Every blocked part needs a fix, unless fixes_for_all has one that covers them. Add the ones the "
+                          "user prefers to corrections and call diagnose again: other limits may still stand in the way.")
     for group in groups:
         for row in group["fixes"]:
             row["say_to_user"] = fix(row) + (f", for a total of {money(row['tco'])}" if "tco" in row else "")

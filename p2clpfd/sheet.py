@@ -124,11 +124,11 @@ _LOOK_FOR_HEADING = 20
 
 
 def _is_heading(cells: list[str]) -> bool:
-    """Does this line name a part column, and a supplier column or a demand next to supplier names?"""
+    """Does this line name a part column, and a supplier column or enough others to be a table?"""
     from .model import canonical
 
     known = {canonical(c) for c in cells}
-    return "part" in known and ("supplier" in known or "demand" in known and len([c for c in cells if c.strip()]) > 3)
+    return "part" in known and ("supplier" in known or len([c for c in cells if c.strip()]) > 3)
 
 
 def _tabulate(lines: Iterable[tuple[int, list[str]]], source: str, word: str,

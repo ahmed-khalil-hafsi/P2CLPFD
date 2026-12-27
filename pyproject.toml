@@ -12,7 +12,7 @@ requires-python = ">=3.9"
 authors = [{name = "Ahmed Khalil Hafsi"}]
 keywords = ["procurement", "sourcing", "allocation", "optimization", "prolog", "mcp", "agents", "supply-chain", "tco"]
 classifiers = [
-    "Development Status :: 5 - Production/Stable",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Financial and Insurance Industry",
     "Intended Audience :: Manufacturing",
     "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",

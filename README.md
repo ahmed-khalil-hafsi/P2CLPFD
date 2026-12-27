@@ -39,11 +39,11 @@ You need SWI-Prolog 9 or later and Python 3.9 or later.
 
 ```bash
 brew install swi-prolog          # or: sudo apt install swi-prolog
-pip install git+https://github.com/ahmed-khalil-hafsi/P2CLPFD
+pip install p2clpfd
 p2clpfd doctor                   # checks that everything works
 ```
 
-More ways to install, and what to do when it fails: [INSTALL.md](INSTALL.md).
+More ways to install, and what to do when it fails: [INSTALL.md](https://github.com/ahmed-khalil-hafsi/P2CLPFD/blob/main/INSTALL.md).
 
 ## Ask it things
 
@@ -61,7 +61,7 @@ Start with `p2clpfd sample`, which writes an example `quotes.csv`.
 | Is my data sound? | `p2clpfd validate quotes.csv` |
 | What rules did it read? | `p2clpfd rules quotes.csv` |
 | How did the rules narrow it down? | `p2clpfd trace quotes.csv` |
-| When should I buy, over several periods? | `p2clpfd plan forecast.csv` |
+| When should I buy? ([needs a `period` column](https://github.com/ahmed-khalil-hafsi/P2CLPFD/blob/main/examples/sample_multiperiod.csv)) | `p2clpfd plan forecast.csv` |
 | Something I can send | `p2clpfd report quotes.csv -o award.html` |
 
 Every command takes `--json`. A file named `-` is read from stdin. Exit codes: 0 answered, 1 no award is possible or
@@ -112,9 +112,10 @@ valve,borex,250,14.20,,,
 | Several periods | `period`, `holding_cost` |
 
 Prices can have decimals. Quantities are whole units. Shares are shares of units, not of spend. Common other headings
-(`vendor`, `price`, `min_order`) are understood, and the [full list](TECHNICAL.md#columns) says which. A cell that
+(`vendor`, `price`, `min_order`) are understood, and the [full list](https://github.com/ahmed-khalil-hafsi/P2CLPFD/blob/main/TECHNICAL.md#columns) says which. A cell that
 cannot be read, a contradiction between rows or half a rule is an error that names the line. A heading it does not know
-is reported, never silently ignored.
+is reported by `validate`. Title rows above the table, totals below it, units in headings such as `Price (EUR)` and
+prices marked "no bid" are understood. A file that mixes currencies is refused.
 
 ## Python
 
@@ -147,18 +148,29 @@ Loading and solving, on one core of a cloud machine. The version before 1.0 was 
 Every event has 5 suppliers. The number of units does not matter: a million take as long as ten.
 
 **Right** is checked three ways. The tests solve hundreds of random small events by trying every possible award and
-compare. [`benchmarks/benchmark.py`](benchmarks/benchmark.py) compares larger ones with HiGHS, an established
+compare. [`benchmarks/benchmark.py`](https://github.com/ahmed-khalil-hafsi/P2CLPFD/blob/main/benchmarks/benchmark.py) compares larger ones with HiGHS, an established
 optimizer. And every award is checked against your rules again before you see it.
 
 **Where it stops.** A cap across hundreds of parts combined with minimum orders and tooling charges can take longer than
 the time limit (60 seconds, `--time-limit`) to prove. You then get the best award found and the most that could still be
 saved, and it is never called optimal. Capping a supplier's share of spend, rather than of units, is not supported.
 
+## When to use something else
+
+- **You need suppliers to log in and bid**, or bundles and conditional discounts. That is a sourcing suite, such as
+  Keelvar, Coupa or Jaggaer. P2CLPFD starts when the quotes are in.
+- **Your problem is not an award**, but routing or scheduling. Use a general solver such as OR-Tools or HiGHS.
+- **You have two suppliers and one price rule.** A spreadsheet is fine.
+
+P2CLPFD is for the step in between: quotes in a file, rules that interact, and a decision you have to defend.
+
 ## More
 
-- [TECHNICAL.md](TECHNICAL.md): columns, Python API, what-if syntax, how the engine works
-- [ROADMAP.md](ROADMAP.md): what is next
+- [TECHNICAL.md](https://github.com/ahmed-khalil-hafsi/P2CLPFD/blob/main/TECHNICAL.md): columns, Python API, what-if syntax, how the engine works
+- [ROADMAP.md](https://github.com/ahmed-khalil-hafsi/P2CLPFD/blob/main/ROADMAP.md): what is next
 - [P2Predict](https://github.com/ahmed-khalil-hafsi/P2Predict): what a part should cost, before you decide who gets it
 
 Built by [Ahmed K. Hafsi](https://ahmedhafsi.com), who works on negotiation and applied game theory in industrial
-procurement. GPLv3.
+procurement.
+
+Copyright (c) 2023-2026 Ahmed Khalil Hafsi. Licensed under the [GNU GPL v3](https://github.com/ahmed-khalil-hafsi/P2CLPFD/blob/main/LICENSE).

@@ -13,7 +13,7 @@ rebates, portfolio caps and routes.
 seconds. Events with hundreds of parts, a cap that binds and a charge per award stop at a gap well under 0.01%. Stronger
 bounds for one-off costs would help both.
 
-**Publish 1.0 to PyPI.** The version there is 0.1.0rc1.
+**Suppliers in columns.** Many quote sheets have a column per supplier. Today they have to be turned into rows first.
 
 ## Rules for working on the engine
 

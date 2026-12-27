@@ -655,6 +655,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     if argv and argv[0] not in parser.commands and (os.path.isfile(argv[0]) or argv[0] == "-"):
         argv.insert(0, "advise")
+    if not argv:
+        parser.print_help()
+        return EXIT_OK
     args = parser.parse_args(argv)
     try:
         return args.func(args)

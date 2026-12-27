@@ -16,11 +16,11 @@ If it is somewhere unusual, set `P2CLPFD_SWIPL` to the `swipl` program.
 ## 2. P2CLPFD
 
 ```bash
-pip install git+https://github.com/ahmed-khalil-hafsi/P2CLPFD
+pip install p2clpfd
 ```
 
-To have it as a command without touching your other packages, use `uv tool install` or `pipx install` with the same
-address. Without installing, from a copy of the repository: `python3 -m p2clpfd`.
+To have it as a command without touching your other packages, use `uv tool install p2clpfd` or `pipx install p2clpfd`.
+For the newest code, install `git+https://github.com/ahmed-khalil-hafsi/P2CLPFD` instead. Without installing, from a copy of the repository: `python3 -m p2clpfd`.
 
 ## 3. Check
 

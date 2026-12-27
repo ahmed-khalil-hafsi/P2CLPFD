@@ -329,7 +329,7 @@ class Solver:
         issues = [*self._event.notes, *report["issues"]]
         status = report["status"]
         return {
-            "status": "warning" if status == "ok" and self._event.notes else status,
+            "status": "warning" if status == "ok" and any(n["severity"] == "warning" for n in issues) else status,
             "issue_count": len(issues),
             "issues": issues,
         }

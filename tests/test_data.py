@@ -35,6 +35,35 @@ class TestReading(SolverCase):
         self.assertEqual(self.tco("part;supplier;demand;unit_cost\nABC;TI;1000;4,20\n"), 4200)
         self.assertEqual(self.tco("part\tsupplier\tdemand\tunit_cost\nABC\tTI\t1000\t4.20\n"), 4200)
 
+    def test_a_sheet_as_buyers_keep_it(self):
+        text = (
+            "RFQ 2027-014 Castings,,,,,,\nIssued 3 March,,,,,,\n,,,,,,\n"
+            "Part Number,Description,Annual Volume,Vendor,Unit Price (EUR),Lead Time (days),Comments\n"
+            "004-1,Bracket,800,Hübner,10.50,30,\n004-1,Bracket,800,Kovo,no bid,,on holiday\n"
+            "004-1,Bracket,800,Tata,9.25,45,ok\nTOTAL,,800,,,,\nPrices valid 30 days,,,,,,\n"
+        )
+        self.assertEqual(self.tco(text), 7400)
+        report = self.solver.validate()
+        self.assertEqual(report["status"], "ok")
+        said = " ".join(i["message"] for i in report["issues"])
+        for words in ("no bid", "'TOTAL'", "'Prices valid 30 days'", "'Comments'"):
+            self.assertIn(words, said)
+
+    def test_a_price_per_hundred_is_not_taken_for_a_unit_price(self):
+        self.solver.load_text("part,supplier,demand,Price (per 100)\na,x,100,500\n")
+        self.assertIsNone(self.solver.solve())
+
+    def test_a_quote_without_a_supplier_is_still_an_error(self):
+        self.rejects(f"{HEAD}\nABC,,10,4\nABC,TI,10,4\n", "supplier is missing")
+
+    def test_currencies_do_not_add_up(self):
+        self.rejects(f"{HEAD}\na,x,5,$4\na,y,5,€4\n", "currencies")
+        self.rejects(f"{HEAD},Currency\na,x,5,4,EUR\na,y,5,4,USD\n", "EUR", "USD")
+        self.assertEqual(self.tco(f"{HEAD},Currency\na,x,5,€4,EUR\n"), 20)
+
+    def test_a_column_per_supplier_says_what_to_do(self):
+        self.rejects("part,demand,TI,CNS\na,5,4,3\n", "one row per quote")
+
     def test_money_is_exact(self):
         self.assertEqual(self.tco(f"{HEAD}\na,x,3,0.1\nb,x,3,0.2\n"), 0.9)
 

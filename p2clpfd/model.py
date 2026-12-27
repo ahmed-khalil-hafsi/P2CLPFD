@@ -33,21 +33,23 @@ class Column(NamedTuple):
 
 COLUMNS: dict[str, Column] = {
     "part": Column("key", "name", "Part, item or lot being bought.",
-                   ("item", "sku", "part_number", "part_no", "material", "lot", "component")),
+                   ("item", "sku", "part_number", "part_no", "item_number", "item_no", "material", "material_number",
+                    "lot", "component")),
     "supplier": Column("key", "name", "Supplier making the quote.",
-                       ("vendor", "bidder", "manufacturer")),
+                       ("vendor", "bidder", "manufacturer", "supplier_name", "vendor_name")),
     "demand": Column("part", "units", "Units of this part to buy. Repeat it on each of the part's rows, or fill it once.",
-                     ("quantity", "qty", "volume", "annual_volume", "eau")),
+                     ("quantity", "qty", "volume", "annual_volume", "annual_demand", "eau")),
     "unit_cost": Column("pair", "money", "Quoted unit price. Decimals are fine.",
-                        ("price", "unit_price", "cost", "quote", "bid")),
+                        ("price", "unit_price", "cost", "quote", "bid", "quoted_price", "price_per_unit")),
     "tier_from": Column("pair", "units", "This row's price applies from this many units. Use one row per price break.",
                         ("price_break", "break_qty", "from_qty", "tier_qty")),
     "price_breaks": Column("pair", "breaks", "All price breaks in one cell: 1:4.20; 1000:3.90; 5000:3.60.",
                            ("tiers", "price_tiers", "volume_breaks")),
     "capacity": Column("pair", "units", "Most this supplier can deliver of this part.",
-                       ("max_qty", "max_quantity")),
+                       ("max_qty", "max_quantity", "max_capacity", "annual_capacity")),
     "moq": Column("pair", "units", "Minimum order. The supplier gets nothing or at least this much.",
-                  ("min_order", "minimum_order", "min_order_qty", "minimum_order_quantity")),
+                  ("min_order", "minimum_order", "min_order_qty", "min_order_quantity",
+                   "minimum_order_qty", "minimum_order_quantity")),
     "share_min": Column("pair", "pct", "Least % of the part this supplier must win. Above 0 it guarantees them a place.",
                         ("min_share",)),
     "share_max": Column("pair", "pct", "Most % of the part this supplier may win.", ("max_share",)),
@@ -111,6 +113,7 @@ _PCT_FACTS = {"share_min", "share_max", "share_increment", "default_increment", 
 # ── cells ─────────────────────────────────────────────────────────────────
 
 _CURRENCY = "$€£¥₹"
+_SYMBOLS = {"€": "EUR", "£": "GBP", "₹": "INR"}  # $ and ¥ each name several currencies
 _TRUE = {"1", "yes", "y", "true", "t", "x"}
 _FALSE = {"0", "no", "n", "false", "f"}
 
@@ -192,8 +195,19 @@ def _parse_breaks(text: str, decimal_comma: bool) -> dict[int, Fraction]:
 
 def canonical(heading: str) -> Optional[str]:
     """The column a heading means, or None."""
-    key = re.sub(r"[^a-z0-9]+", "_", heading.lower()).strip("_")
-    return key if key in COLUMNS else _ALIASES.get(key)
+    for name in (heading, _UNIT.sub("", heading)):
+        key = _key(name)
+        if key in COLUMNS or key in _ALIASES:
+            return _ALIASES.get(key, key)
+    return None
+
+
+#: "(EUR)" or "[days]" after a heading. Not "(per 100)", which changes the price.
+_UNIT = re.compile(r"\s*[(\[]\s*([A-Z]{3}|[$€£¥₹%]|days?|units?|pcs|pieces|ea)\s*[)\]]\s*$")
+
+
+def _key(heading: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", heading.lower()).strip("_")
 
 
 def closest(word: str, options: Any) -> str:
@@ -330,8 +344,8 @@ class Event:
             if (hit_s or supplier is None) and (hit_p or part is None):
                 del self.facts[key]
 
-    def note(self, message: str) -> None:
-        self.notes.append({"kind": "input", "severity": "warning", "message": message})
+    def note(self, message: str, severity: str = "warning") -> None:
+        self.notes.append({"kind": "input", "severity": severity, "message": message})
 
 
 # ── from a table ──────────────────────────────────────────────────────────
@@ -350,6 +364,7 @@ def event_from_table(table: Table) -> Event:
     tiers: dict[tuple[str, str], dict[int, tuple[Fraction, int]]] = {}
     periods: dict[tuple, tuple[Any, int]] = {}
     word = table.row_word
+    no_bids = 0
 
     def fail(line: int, message: str) -> None:
         raise DataError(f"{table.source}, {word} {line}: {message}")
@@ -367,12 +382,19 @@ def event_from_table(table: Table) -> Event:
             text = text.strip()
             if column is None or not text:
                 continue
+            if column in ("unit_cost", "price_breaks") and _key(text) in _NO_BID:
+                no_bids += 1
+                continue
             try:
                 row[column] = parse(column, text, table.decimal_comma)
             except ValueError as exc:
                 who = "/".join(cells.get(h, "?") for h, c in names.items() if c in ("supplier", "part"))
                 fail(line, f"{column} for {who} is {text!r}, which {exc}.")
         part, supplier = row.pop("part", None), row.pop("supplier", None)
+        if part and not supplier and (not row or _TOTAL.match(part)):
+            event.note(f"{word.capitalize()} {line} ({part!r}) names no supplier, so it was read as a total or a "
+                       f"remark and left out.", "info")
+            continue
         if not part or not supplier:
             fail(line, f"the {'part' if not part else 'supplier'} is missing.")
         _check_row(row, lambda message, line=line: fail(line, message))
@@ -414,6 +436,8 @@ def event_from_table(table: Table) -> Event:
             once(seen, key, value, line, f"{column} for {'/'.join(map(str, key[1:])) or 'the event'}")
             event.put(column, value, supplier, part)
 
+    if no_bids:
+        event.note(f"{no_bids} quote{'s are' if no_bids > 1 else ' is'} marked as no bid and left out.", "info")
     for (supplier, part), held in tiers.items():
         if set(held) == {0}:
             event.facts[("cost", supplier, part)] = held[0][0]
@@ -429,6 +453,11 @@ def event_from_table(table: Table) -> Event:
     return event
 
 
+#: What people type in the price of a supplier who did not quote.
+_NO_BID = {"", "no_bid", "nobid", "no_quote", "nb", "nq", "n_a", "na", "none", "declined"}
+_TOTAL = re.compile(r"(grand |sub[- ]?)?(total|sum)\b", re.I)
+
+
 def _show(value: Any) -> str:
     if isinstance(value, Fraction):
         return f"{float(value):,.10g}" if value.denominator != 1 else f"{value.numerator:,}"
@@ -439,16 +468,23 @@ def _show(value: Any) -> str:
     return {True: "yes", False: "no"}.get(value, str(value)) if isinstance(value, bool) else str(value)
 
 
+#: Columns that quote files often have and no rule needs.
+_HARMLESS = {"description", "part_description", "part_name", "comment", "comments", "note", "notes", "remark", "remarks",
+             "currency", "uom", "unit", "category", "contact", "country", "date", "status", "incoterm", "incoterms"}
+
+
 def _match_headings(table: Table, event: Event) -> dict[str, str]:
     names: dict[str, str] = {}
     taken: dict[str, str] = {}
-    exact = {h: re.sub(r"[^a-z0-9]+", "_", h.lower()).strip("_") for h in table.headings}
+    exact = {h: _key(h) for h in table.headings}
+    _one_currency(table)
     # A column's own name beats another heading that merely means the same.
     for heading in sorted(table.headings, key=lambda h: exact[h] not in COLUMNS):
         column = canonical(heading)
         if column is None:
-            hint = closest(exact[heading], [*COLUMNS, *_ALIASES])
-            event.note(f"The column {heading!r} is not one P2CLPFD uses, so it was ignored.{hint}")
+            hint = "" if exact[heading] in _HARMLESS else closest(exact[heading], [*COLUMNS, *_ALIASES])
+            event.note(f"The column {heading!r} is not one P2CLPFD uses, so it was ignored.{hint}",
+                       "warning" if hint else "info")
         elif column in taken:
             if exact[heading] == column:
                 raise DataError(f"{table.source} has two columns called {heading}")
@@ -459,7 +495,8 @@ def _match_headings(table: Table, event: Event) -> dict[str, str]:
     if missing:
         raise DataError(
             f"{table.source} is not a sourcing file: it needs {' and '.join(missing)} "
-            f"column{'s' if len(missing) > 1 else ''} (found: {', '.join(table.headings) or 'nothing'})"
+            f"column{'s' if len(missing) > 1 else ''} (found: {', '.join(table.headings) or 'nothing'}). "
+            f"It needs one row per quote. If each supplier has a column of its own, turn those into rows first"
         )
     shares = [h for h, c in names.items() if c in ("share_min", "share_max", "global_share_cap", "route_share_cap")]
     for heading in shares:
@@ -471,6 +508,24 @@ def _match_headings(table: Table, event: Event) -> dict[str, str]:
         if found and max(found) <= 1 and any(v.denominator != 1 for v in found):
             raise DataError(f"{table.source}: {heading} looks like fractions. Write 30 or 30%, not 0.3.")
     return names
+
+
+def _one_currency(table: Table) -> None:
+    """Adding euros to dollars gives a confident wrong total, so refuse."""
+    found: dict[str, int] = {}
+    for line, cells in table.rows:
+        for heading, text in cells.items():
+            if _key(heading) in ("currency", "ccy", "curr"):
+                marks = [text.upper()] if text else []
+            elif canonical(heading) and COLUMNS[canonical(heading)].kind in ("money", "signed_money"):
+                marks = [c for c in text if c in _CURRENCY]
+            else:
+                continue
+            for mark in marks:
+                found.setdefault(_SYMBOLS.get(mark, mark), line)
+    if len(found) > 1:
+        where = " and ".join(f"{mark} ({table.row_word} {line})" for mark, line in list(found.items())[:2])
+        raise DataError(f"{table.source} mixes currencies: {where}. Convert every price to one currency first.")
 
 
 def _check_row(row: dict[str, Any], fail: Any) -> None:

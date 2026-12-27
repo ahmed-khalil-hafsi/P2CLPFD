@@ -11,14 +11,14 @@ on all of them, but two different values are an error.
 
 | Column | Applies to | Meaning | Also read as |
 |---|---|---|---|
-| part | names the quote | Part, item or lot being bought. | item, sku, part_number, part_no, material, lot, component |
-| supplier | names the quote | Supplier making the quote. | vendor, bidder, manufacturer |
-| demand | the part | Units of this part to buy. Repeat it on each of the part's rows, or fill it once. | quantity, qty, volume, annual_volume, eau |
-| unit_cost | this supplier on this part | Quoted unit price. Decimals are fine. | price, unit_price, cost, quote, bid |
+| part | names the quote | Part, item or lot being bought. | item, sku, part_number, part_no, item_number, item_no, material, material_number, lot, component |
+| supplier | names the quote | Supplier making the quote. | vendor, bidder, manufacturer, supplier_name, vendor_name |
+| demand | the part | Units of this part to buy. Repeat it on each of the part's rows, or fill it once. | quantity, qty, volume, annual_volume, annual_demand, eau |
+| unit_cost | this supplier on this part | Quoted unit price. Decimals are fine. | price, unit_price, cost, quote, bid, quoted_price, price_per_unit |
 | tier_from | this supplier on this part | This row's price applies from this many units. Use one row per price break. | price_break, break_qty, from_qty, tier_qty |
 | price_breaks | this supplier on this part | All price breaks in one cell: 1:4.20; 1000:3.90; 5000:3.60. | tiers, price_tiers, volume_breaks |
-| capacity | this supplier on this part | Most this supplier can deliver of this part. | max_qty, max_quantity |
-| moq | this supplier on this part | Minimum order. The supplier gets nothing or at least this much. | min_order, minimum_order, min_order_qty, minimum_order_quantity |
+| capacity | this supplier on this part | Most this supplier can deliver of this part. | max_qty, max_quantity, max_capacity, annual_capacity |
+| moq | this supplier on this part | Minimum order. The supplier gets nothing or at least this much. | min_order, minimum_order, min_order_qty, min_order_quantity, minimum_order_qty, minimum_order_quantity |
 | share_min | this supplier on this part | Least % of the part this supplier must win. Above 0 it guarantees them a place. | min_share |
 | share_max | this supplier on this part | Most % of the part this supplier may win. | max_share |
 | fixed_cost | this supplier on this part | One-off charge if the supplier is awarded the part, such as tooling. | tooling, tooling_cost, nre, setup_cost, one_off_cost |

@@ -60,10 +60,13 @@ def read(path: str, sheet: Optional[str] = None) -> Table:
 def from_text(text: str, source: str = "data") -> Table:
     """Parse delimited text. The delimiter is whichever the heading uses."""
     text = text.lstrip("\ufeff")
-    first = next((line for line in text.splitlines() if line.strip()), "")
-    if not first:
+    top = [line for line in text.splitlines() if line.strip()][:_LOOK_FOR_HEADING]
+    if not top:
         raise DataError(f"{source} is empty")
-    delimiter = max(",;\t|", key=first.count)
+    delimiter = next(
+        (d for line in top for d in ",;\t|" if _is_heading(next(csv.reader([line], delimiter=d)))),
+        max(",;\t|", key=top[0].count),
+    )
     reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter)
     lines: list[tuple[int, list[str]]] = []
     try:
@@ -114,11 +117,24 @@ def _cell_text(value: Any) -> str:
     return str(value)
 
 
+#: Lines searched for the heading. Titles, dates and logos often sit above it.
+_LOOK_FOR_HEADING = 20
+
+
+def _is_heading(cells: list[str]) -> bool:
+    """Does this line name both a part and a supplier column?"""
+    from .model import canonical
+
+    return {"part", "supplier"} <= {canonical(c) for c in cells}
+
+
 def _tabulate(lines: Iterable[tuple[int, list[str]]], source: str, word: str,
               strict: bool) -> Table:
     lines = [(n, cells) for n, cells in lines if any(c.strip() for c in cells)]
     if not lines:
         raise DataError(f"{source} is empty")
+    top = next((i for i, (_, cells) in enumerate(lines[:_LOOK_FOR_HEADING]) if _is_heading(cells)), 0)
+    lines = lines[top:]
     headings = [h.strip() for h in lines[0][1]]
     while headings and not headings[-1]:
         headings.pop()

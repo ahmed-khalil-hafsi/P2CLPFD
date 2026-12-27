@@ -1,14 +1,13 @@
 """
 Unit tests for the report layer.
 
-`render_html` takes a payload and returns a string — no solver, no files —
+`render_html` takes a payload and returns a string, with no solver and no files,
 so the whole presentation layer is testable without SWI-Prolog, and these
-run everywhere. The end-to-end wiring lives in test_cli_mcp.py.
+run everywhere. The end-to-end wiring lives in test_cli.py.
 
     python -m unittest discover tests
 """
 
-import json
 import re
 import unittest
 
@@ -104,80 +103,42 @@ class TestAwardSummary(unittest.TestCase):
         self.assertEqual(report._award_summary(None)["awarded"], 0)
 
 
-class TestSummarizeTrace(unittest.TestCase):
-    def _trace(self, *events) -> str:
-        return "\n".join(json.dumps(e) for e in events)
+def _phase(name, *ranges) -> dict:
+    """One trace phase: (supplier, min, least, max, size) on part bolt."""
+    return {"phase": name, "vars": [
+        {"part": "bolt", "supplier": s, "min": low, "least": least, "max": high, "size": size}
+        for s, low, least, high, size in ranges
+    ]}
 
+
+class TestSummarizeTrace(unittest.TestCase):
     def test_keeps_only_what_changed(self):
-        summary = report.summarize_trace(self._trace(
-            {"event": "model_built", "parts": ["bolt"], "suppliers": ["a", "b"]},
-            {"event": "domain_snapshot", "phase": "parts", "vars": [
-                {"name": "q.a.bolt", "domain": [0, 1, 2]},
-                {"name": "q.b.bolt", "domain": [0, 1, 2]},
-            ]},
-            {"event": "domain_snapshot", "phase": "capacity", "vars": [
-                {"name": "q.a.bolt", "domain": [0, 1]},     # narrowed
-                {"name": "q.b.bolt", "domain": [0, 1, 2]},  # untouched
-            ]},
-        ))
-        capacity = summary["phases"][1]
-        self.assertEqual([v["name"] for v in capacity["changed"]], ["q.a.bolt"])
+        summary = report.summarize_trace({"phases": [
+            _phase("demand", ("a", 0, 1, 2, 3), ("b", 0, 1, 2, 3)),
+            _phase("capacity", ("a", 0, 1, 1, 2), ("b", 0, 1, 2, 3)),
+        ]})
+        self.assertEqual([v["supplier"] for v in summary["phases"][1]["changed"]], ["a"])
 
     def test_records_the_range_before_and_after(self):
-        summary = report.summarize_trace(self._trace(
-            {"event": "domain_snapshot", "phase": "parts", "vars": [
-                {"name": "q.a.bolt", "domain": [0, 1, 2, 3]},
-            ]},
-            {"event": "domain_snapshot", "phase": "risk", "vars": [
-                {"name": "q.a.bolt", "domain": [2, 3]},
-            ]},
-        ))
+        summary = report.summarize_trace({"phases": [
+            _phase("demand", ("a", 0, 1, 300, 301)),
+            _phase("moq", ("a", 0, 75, 300, 227)),
+        ]})
         narrowed = summary["phases"][1]["changed"][0]
-        self.assertEqual((narrowed["was_min"], narrowed["was_max"]), (0, 3))
-        self.assertEqual((narrowed["min"], narrowed["max"], narrowed["size"]), (2, 3, 2))
+        self.assertEqual((narrowed["was"], narrowed["now"]), ("0 to 300", "0 or 75 to 300"))
 
-    def test_drops_the_domain_values_themselves(self):
-        # A 20,000-unit part carries 20,001 integers per variable per phase.
-        # Keeping them would put megabytes of digits in the document.
-        summary = report.summarize_trace(self._trace(
-            {"event": "domain_snapshot", "phase": "parts", "vars": [
-                {"name": "q.a.bolt", "domain": list(range(5000))},
-            ]},
-        ))
-        self.assertNotIn("domain", summary["phases"][0]["changed"][0])
+    def test_a_rule_that_changed_nothing_is_left_out(self):
+        same = ("a", 0, 1, 2, 3)
+        summary = report.summarize_trace({"phases": [_phase("demand", same), _phase("capacity", same)]})
+        self.assertEqual([p["phase"] for p in summary["phases"]], ["demand"])
 
     def test_every_phase_is_explained_in_english(self):
-        summary = report.summarize_trace(self._trace(
-            *[{"event": "domain_snapshot", "phase": phase,
-               "vars": [{"name": "q.a.bolt", "domain": [0, 1]}]}
-              for phase in report._PHASE_LABELS]
-        ))
-        for phase in summary["phases"]:
-            self.assertNotEqual(phase["label"], phase["phase"],
-                                f"{phase['phase']} has no plain-language label")
-            self.assertTrue(phase["explanation"])
+        for name, (label, explanation) in report._PHASE_LABELS.items():
+            self.assertNotIn("_", label, name)
+            self.assertTrue(explanation, name)
 
-    def test_collects_the_solutions_and_the_optimum(self):
-        summary = report.summarize_trace(self._trace(
-            {"event": "domain_snapshot", "phase": "parts", "vars": [
-                {"name": "q.a.bolt", "domain": [0, 1]}]},
-            {"event": "solution_found", "tco": 120, "type": "first"},
-            {"event": "solution_found", "tco": 100, "type": "better"},
-            {"event": "optimal", "tco": 100},
-        ))
-        self.assertEqual([s["tco"] for s in summary["solutions"]], [120, 100])
-        self.assertEqual(summary["tco"], 100)
-
-    def test_a_trace_with_no_snapshots_is_nothing_to_show(self):
-        self.assertIsNone(report.summarize_trace(""))
-        self.assertIsNone(report.summarize_trace(
-            self._trace({"event": "infeasible"})))
-
-    def test_a_truncated_line_does_not_sink_the_report(self):
-        raw = '{"event":"domain_snapshot","phase":"parts","vars":[{"name":"q.a.b"\n'
-        raw += json.dumps({"event": "domain_snapshot", "phase": "risk",
-                           "vars": [{"name": "q.a.bolt", "domain": [1]}]})
-        self.assertEqual(len(report.summarize_trace(raw)["phases"]), 1)
+    def test_nothing_to_show(self):
+        self.assertIsNone(report.summarize_trace({"phases": []}))
 
 
 class TestRuleNames(unittest.TestCase):
@@ -226,7 +187,7 @@ class TestRuleNames(unittest.TestCase):
         self.assertIn("smallest order this supplier will accept", text)
         self.assertIn("stops a cheap supplier quietly becoming critical", text)
         # A rule that did not shape this award is not explained here.
-        self.assertNotIn("route", text)
+        self.assertNotIn("cap on a route", text)
 
     def test_no_glossary_when_no_rule_was_named(self):
         self.assertEqual(report._glossary(_payload()), "")
@@ -326,7 +287,7 @@ class TestRenderHTML(unittest.TestCase):
         )
         text = _text(report.render_html(payload))
         self.assertIn("100", text)
-        self.assertIn("rebates", text)
+        self.assertIn("Rebates earned", text)
 
     def test_empty_sections_are_left_out(self):
         text = _text(report.render_html(_payload()))
@@ -352,19 +313,16 @@ class TestRenderHTML(unittest.TestCase):
         self.assertIn("otif 82 below 95", text)
 
     def test_the_trace_reads_as_rules_not_variables(self):
-        payload = _payload(trace=report.summarize_trace("\n".join(json.dumps(e) for e in [
-            {"event": "domain_snapshot", "phase": "parts",
-             "vars": [{"name": "q.alpha.bolt", "domain": [0, 1, 2]}]},
-            {"event": "domain_snapshot", "phase": "risk",
-             "vars": [{"name": "q.alpha.bolt", "domain": [2]}]},
-        ])))
+        payload = _payload(trace=report.summarize_trace({"phases": [
+            _phase("demand", ("alpha", 0, 1, 2, 3)),
+            _phase("capacity", ("alpha", 0, 1, 1, 2)),
+        ]}))
         text = _text(report.render_html(payload))
-        self.assertIn("alpha on bolt", text)          # not q.alpha.bolt
-        self.assertNotIn("q.alpha.bolt", text)
-        self.assertIn("Sourcing rules", text)
+        self.assertIn("alpha on bolt", text)
+        self.assertIn("Capacity on each part", text)
 
     def test_a_portfolio_share_rule_is_shown_on_one_scale(self):
-        # sensitivity.pl reports what the award uses in units even for a rule
+        # The engine reports what the award uses in units even for a rule
         # whose limit is a percentage, so the raw pair reads "used 188, limit
         # 40". A document someone audits cannot carry two scales in one row.
         used, limit = report._used_against_limit(
@@ -391,7 +349,7 @@ class TestRenderHTML(unittest.TestCase):
         self.assertEqual((used, limit), ("60", "60"))
 
     def test_an_unconvertible_share_is_left_alone_not_guessed(self):
-        # No award to compute a percentage from — say nothing rather than
+        # No award to compute a percentage from, so say nothing rather than
         # invent a denominator.
         used, limit = report._used_against_limit(
             _payload(allocation=None),
@@ -414,10 +372,6 @@ class TestRenderHTML(unittest.TestCase):
 
     def test_an_unknown_rule_name_still_reads_as_words(self):
         self.assertEqual(report._rule("some_new_rule"), "some new rule")
-
-    def test_a_settled_quantity_is_one_number_not_a_range(self):
-        self.assertEqual(report._range(75, 75), "75")
-        self.assertIn("&ndash;", report._range(75, 150))
 
 
 if __name__ == "__main__":

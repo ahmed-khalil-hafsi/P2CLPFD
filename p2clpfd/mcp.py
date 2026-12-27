@@ -1,772 +1,555 @@
 """
-P2CLPFD MCP Server
+The same solver, for agents: an MCP server over stdio with no dependencies.
 
-Exposes the procurement engine as tools any AI agent can call, over stdio
-JSON-RPC. No dependencies beyond p2clpfd + stdlib.
+The tool descriptions are part of the product. An agent chooses by reading
+them, so each says which question it answers and what to do with the reply.
+Answers carry ``say_to_user`` sentences where wording matters, because a model
+left to describe raw numbers will sometimes describe them wrong.
 
-The tool descriptions are part of the product. An agent picks tools by
-reading them, so each one says what question it answers and when to reach
-for it — `get_advice` leads because "what should I do?" is almost always
-the real question, and a bare TCO invites an agent to editorialize where
-it should be quoting computed findings instead.
-
-Usage:
-    p2clpfd mcp             # via the CLI
-    p2clpfd-mcp             # dedicated entry point
-    python -m p2clpfd.mcp   # directly
+Speaks both the stateless protocol (2026-07-28) and the older ones that open
+with ``initialize``.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import sys
-from traceback import format_exc
-from typing import Any
+from typing import Any, Callable, Optional
 
 from . import __version__
-from .solver import Solver
+from .errors import P2CLPFDError
+from .model import COLUMNS
+from .solver import DEFAULT_TIME_LIMIT, Solver
+from .text import fix, money, proof
 
-PROTOCOL_VERSION = "2024-11-05"
+MODERN = "2026-07-28"
+LEGACY = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+_META = "io.modelcontextprotocol/"
 
-# URI of the resource that documents the CSV columns. Kept as a constant
-# because both the resource listing and the csv_path description below refer
-# to it — they must never drift apart.
-CSV_SCHEMA_URI = "p2clpfd://csv-schema"
+SCHEMA_URI = "p2clpfd://columns"
+INFO = {"name": "p2clpfd", "version": __version__}
+CAPABILITIES = {"tools": {}, "resources": {}}
 
-_CSV_ARG = {
-    "type": "string",
+INSTRUCTIONS = """\
+P2CLPFD finds the cheapest way to split purchases across suppliers under sourcing rules, and proves it. \
+Give any tool the user's quote file, or the quotes themselves as rows. Start with get_advice. \
+If no award is possible, diagnose says what would fix it. Before acting on data you typed or converted yourself, \
+call read_rules and confirm the rules with the user. Quote say_to_user sentences as they are, and never estimate \
+a cost, saving or winning price: ask a tool for it."""
+
+#: Parts listed in one reply before the rest are summarised.
+MOST_PARTS = 40
+
+# ── tools ─────────────────────────────────────────────────────────────────
+
+_DATA = {
+    "file": {
+        "type": "string",
+        "description": "Absolute path of a .csv, .tsv, .xlsx or .json file with one row per quote. "
+                       f"Resource {SCHEMA_URI} lists the columns.",
+    },
+    "rows": {
+        "type": "array",
+        "items": {"type": "object"},
+        "description": 'The quotes themselves, instead of a file: [{"part": "ABC", "supplier": "TI", '
+                       '"demand": 1000, "unit_cost": 4.2, "capacity": 600}, ...].',
+    },
+    "csv_text": {"type": "string", "description": "CSV text, instead of a file."},
+}
+_LIMITS = {
+    "time_limit": {
+        "type": "number", "exclusiveMinimum": 0,
+        "description": f"Seconds before answering with the best found so far. Default {DEFAULT_TIME_LIMIT:g}.",
+    },
+    "increment_pct": {
+        "type": "number", "exclusiveMinimum": 0,
+        "description": "Only award multiples of this % of demand, for round splits such as 60/40. Must divide "
+                       "100. Use it only if the user wants round splits: it can cost a little more.",
+    },
+}
+_CHANGES = {
+    "type": "array",
+    "items": {"type": ["object", "string"]},
     "description": (
-        "Absolute path to the CSV file with procurement data — one row per "
-        "supplier-part pair. Required columns: part, supplier, demand, "
-        "unit_cost. Everything else (capacity, moq, share bounds, "
-        "qualification gates, landed cost, periods) is optional and means "
-        f"'no constraint' when blank. Read the resource {CSV_SCHEMA_URI} for "
-        "the full column reference before writing or editing a CSV."
+        "Changes in the file's own column names, applied in order. "
+        '{"supplier": "TI", "unit_cost": "+10%"} moves every TI price; add "part" for one quote. '
+        '{"supplier": "TI", "part": "ABC", "capacity": 500} sets a value and null lifts the rule. '
+        '{"part": "ABC", "dual_source": false}. {"supplier": "TI", "exclude": true} drops a supplier. '
+        'A supplier, part and unit_cost not in the data add a new quote.'
     ),
 }
 
-# ── tool schemas ──────────────────────────────────────────────────────────
+
+def _schema(properties: dict, *required: str, solves: bool = True) -> dict:
+    return {
+        "type": "object",
+        "properties": {**_DATA, **properties, **(_LIMITS if solves else {})},
+        "required": list(required),
+        "additionalProperties": False,
+    }
+
+
+_WHO = {
+    "supplier": {"type": "string", "description": "Supplier name as in the data."},
+    "part": {"type": "string", "description": "Part name as in the data."},
+}
+_STEP = {
+    "type": "integer", "minimum": 1,
+    "description": "Loosen quantities by this many units and percentages by one point. Left out, quantities "
+                   "move by a tenth and percentages by five points.",
+}
+_SCENARIOS = {
+    "type": "array", "minItems": 1,
+    "items": {
+        "type": "object",
+        "properties": {"name": {"type": "string"}, "changes": _CHANGES},
+        "required": ["name", "changes"],
+    },
+}
+_READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
+
+
+def _tool(name: str, title: str, description: str, schema: dict, **hints: bool) -> dict:
+    return {"name": name, "title": title, "description": description, "inputSchema": schema,
+            "annotations": {"title": title, **_READ_ONLY, **hints}}
+
 
 TOOLS = [
-    {
-        "name": "get_advice",
-        "description": (
-            "START HERE for any sourcing question. Solves for the cheapest legal "
-            "award and then interprets it: whether the data is fit to decide on, "
-            "where supply risk is concentrated, which constraint is worth "
-            "negotiating, and whether a rebate is nearly within reach. Returns a "
-            "one-line verdict plus ranked findings, each with a 'say_to_user' "
-            "sentence already written in plain procurement language — quote those "
-            "rather than describing the numbers yourself. If the model is "
-            "infeasible this explains WHICH rule to relax instead of just saying no. "
-            "If a solve is slow, this will also tell you so and suggest the award "
-            "grid described under set_award_grid."
-        ),
-        "inputSchema": {
+    _tool(
+        "get_advice", "Award and advice",
+        "START HERE. Finds the cheapest award that follows the rules and says what to do about it: whether the data "
+        "is sound, where supply risk sits, which rule or quote is worth negotiating. Returns a verdict, ranked "
+        "findings with ready-to-quote say_to_user sentences, and spend per supplier. If no award is possible, it "
+        "says which rule to move and how far.",
+        _schema({}),
+    ),
+    _tool(
+        "solve_allocation", "Cheapest award",
+        "The quantities: who gets how much of each part, at what landed price. `optimal` true means it is proven that "
+        "no cheaper award follows the rules; otherwise gap_pct bounds what could still be saved. Use get_advice when "
+        "the user wants to know what to do.",
+        _schema({
+            "max_cost": {"type": "number", "description": "A budget. Reports over_budget if the cheapest award exceeds it."},
+            "changes": _CHANGES,
+            "parts": {"type": "array", "items": {"type": "string"},
+                      "description": "Only list these parts. The whole event is still solved together."},
+        }),
+    ),
+    _tool(
+        "explain_supplier", "Why this supplier?",
+        "Answers 'why did X lose?' and 'what if we gave X more?'. Says whether a rule or the price kept them out, the "
+        "quote at which they would start to win, and the exact extra cost of giving them a set share.",
+        _schema({
+            **_WHO,
+            "share_pct": {"type": "number", "exclusiveMinimum": 0, "maximum": 100,
+                          "description": "Price giving them at least this % of the part."},
+            "qty": {"type": "integer", "minimum": 1, "description": "Price giving them at least this many units."},
+        }, "supplier", "part"),
+    ),
+    _tool(
+        "price_targets", "Winning price per losing quote",
+        "Answers 'what do I ask each supplier for?'. For every losing quote, the unit price below which it starts to "
+        "win volume, closest first. Use it to prepare a negotiation round.",
+        _schema({
+            **{k: {**v, "description": v["description"] + " Optional filter."} for k, v in _WHO.items()},
+            "limit": {"type": "integer", "minimum": 1, "description": "Most quotes to return. Default 25."},
+        }),
+    ),
+    _tool(
+        "analyze_sensitivity", "What each rule costs",
+        "Answers 'which of our rules cost money?'. Loosens each rule the award is pressed against, solves again and "
+        "returns the exact saving, largest first. A saving of 0 means it is not worth raising.",
+        _schema({"step": _STEP}),
+    ),
+    _tool(
+        "compare_scenarios", "What if",
+        "Answers 'what if?'. Solves each scenario in full and reports its cost against the event as it is. The data "
+        "itself is never changed. Set include_awards to see the quantities too.",
+        _schema({"scenarios": _SCENARIOS,
+                 "include_awards": {"type": "boolean", "description": "Also return each scenario's quantities."}},
+                "scenarios"),
+    ),
+    _tool(
+        "diagnose", "Why is no award possible?",
+        "When the rules conflict, finds every single change that would make an award possible, with the smallest "
+        "amount it has to move.",
+        _schema({}),
+    ),
+    _tool(
+        "validate_data", "Check the data",
+        "Finds problems before anyone trusts a number: columns that were not recognised, capacity below demand, "
+        "minimum orders nobody can meet, shares that cannot add up, parts without quotes. On status error, fix the "
+        "data first.",
+        _schema({}, solves=False),
+    ),
+    _tool(
+        "read_rules", "Read the rules back",
+        "What the solver understood: demand and rules per part, each quote with its landed price after FX, freight "
+        "and adjustments, limits per supplier, and quotes excluded by qualification with the reason. A missing key "
+        "means no limit. Use it to confirm the rules with the user, and to see why a supplier is not considered.",
+        _schema({}),
+    ),
+    _tool(
+        "solve_multiperiod", "Plan across periods",
+        "For data with a period column: how much to buy from whom in each period, buying ahead where a later period "
+        "is short or dear. Includes holding cost. rules_not_applied lists rules this model leaves out: tell the user.",
+        _schema({}),
+    ),
+    _tool(
+        "solve_trace", "How the rules narrowed it down",
+        "For each part and supplier, the range they could still win after each kind of rule. Use it to show which "
+        "rule stopped a supplier from getting more. For the price side use explain_supplier.",
+        _schema({"parts": {"type": "array", "items": {"type": "string"}, "description": "Only these parts."}}),
+    ),
+    _tool(
+        "write_report", "Write the decision up",
+        "Writes one self-contained HTML file with the verdict, award, negotiation agenda, what-ifs and reasoning, "
+        "stamped with the source file's checksum. Use it when the answer has to be sent, kept or defended. Needs a "
+        "file, not rows.",
+        {
             "type": "object",
             "properties": {
-                "csv_path": _CSV_ARG,
-                "sensitivity_step": {
-                    "type": "integer",
-                    "description": (
-                        "How far to relax quantity limits when pricing negotiation "
-                        "levers. Use roughly 5-10% of a typical order quantity; "
-                        "1 (the default) can report zero savings on large volumes "
-                        "simply because one extra unit changes nothing."
-                    ),
-                },
+                "file": _DATA["file"],
+                "output_path": {"type": "string", "description": "Absolute path of the .html file to write."},
+                "overwrite": {"type": "boolean", "description": "Replace the file if it exists. Default false."},
+                "scenarios": _SCENARIOS,
+                **_LIMITS,
             },
-            "required": ["csv_path"],
+            "required": ["file", "output_path"],
+            "additionalProperties": False,
         },
-    },
-    {
-        "name": "solve_allocation",
-        "description": (
-            "Find the cost-optimal supplier allocation. Returns TCO and per-part "
-            "quantities with unit costs. This is a proof of optimality, not a "
-            "heuristic guess — no cheaper legal award exists. Use get_advice "
-            "instead when the user wants to know what to DO about the result."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "csv_path": _CSV_ARG,
-                "max_cost": {
-                    "type": "integer",
-                    "description": (
-                        "Optional budget ceiling. Returns infeasible if the "
-                        "cheapest legal award costs more than this."
-                    ),
-                },
-            },
-            "required": ["csv_path"],
-        },
-    },
-    {
-        "name": "validate_data",
-        "description": (
-            "Check procurement data for problems before trusting any result: "
-            "price-break gaps, minimum orders above capacity, shares that cannot "
-            "sum to demand, capacity below demand, missing prices, and suppliers "
-            "excluded by qualification rules. Returns status 'error' (the answer "
-            "would be wrong or impossible), 'warning' (looks unintended), or 'ok'. "
-            "Call this first when the data is unfamiliar; on 'error', fix the data "
-            "before quoting any cost."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {"csv_path": _CSV_ARG},
-            "required": ["csv_path"],
-        },
-    },
-    {
-        "name": "read_rules",
-        "description": (
-            "Read back what the solver understood from the CSV, before trusting "
-            "an award: each part's demand and sourcing rules, each quote with its "
-            "effective unit cost after FX, freight and adjustments, capacity, "
-            "minimum order, share band, one-off cost and whether the supplier "
-            "passes qualification — plus portfolio-wide rules. Defaults are "
-            "filled in; an absent key means no limit. Use it to confirm the "
-            "user's rules with them in plain words ('CNS may take at most 20% "
-            "of ABC') — validate_data only reports what is wrong."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {"csv_path": _CSV_ARG},
-            "required": ["csv_path"],
-        },
-    },
-    {
-        "name": "analyze_sensitivity",
-        "description": (
-            "Answer 'where should I negotiate?'. Finds the constraints the optimal "
-            "award is pressed against (binding) and prices each one by re-solving "
-            "with it relaxed one step. Returns negotiation_levers sorted by "
-            "savings, largest first — that ordering IS the negotiation agenda. "
-            "A lever worth 0 means loosening that rule saves nothing, which is "
-            "just as useful: it tells the buyer not to spend effort there."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "csv_path": _CSV_ARG,
-                "step": {
-                    "type": "integer",
-                    "description": (
-                        "Relaxation size for quantity limits (capacity, minimum "
-                        "order). Percentages and supplier counts always move by 1."
-                    ),
-                },
-            },
-            "required": ["csv_path"],
-        },
-    },
-    {
-        "name": "compare_scenarios",
-        "description": (
-            "Answer 'what if?'. Compares sourcing scenarios against a baseline and "
-            "returns each one's cost plus the delta. Use for questions like 'what "
-            "if we dropped the dual-sourcing rule?' or 'what if supplier2 raises "
-            "prices 10%?'. Overrides do not mutate the underlying data.\n\n"
-            "Write names exactly as they appear in the CSV, capitals included — "
-            "'share(ABC,TI,70,70)' means part ABC and supplier TI. In a remove "
-            "template, '_' means any value. An override the tool does not "
-            "recognise is rejected rather than ignored."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "csv_path": _CSV_ARG,
-                "scenarios": {
-                    "type": "array",
-                    "description": (
-                        "Scenarios to compare. Put the untouched baseline first so "
-                        "the deltas are measured against it."
-                    ),
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "name": {"type": "string"},
-                            "overrides": {
-                                "type": "array",
-                                "description": (
-                                    "Each override is one of: "
-                                    '{"set": "share(ABC,TI,70,70)"} (min/max %), '
-                                    '{"set": "cost(TI,ABC,85)"}, '
-                                    '{"remove": "dual_source(ABC)"}, '
-                                    '{"remove": "max_global_share(TI,_)"}, '
-                                    '{"cost_delta": ["TI","ABC",10]} (whole percent), '
-                                    '{"demand_delta": ["ABC",-5]} (whole percent)'
-                                ),
-                                "items": {"type": "object"},
-                            },
-                        },
-                        "required": ["name"],
-                    },
-                },
-            },
-            "required": ["csv_path", "scenarios"],
-        },
-    },
-    {
-        "name": "solve_multiperiod",
-        "description": (
-            "Allocate across time periods with inventory carryover, when the CSV "
-            "has a 'period' column. The plan may deliberately buy ahead of demand "
-            "when a later period's capacity is too tight and carrying stock is "
-            "cheaper than the shortfall. Returns per-period awards and the closing "
-            "inventory for each period; the cost includes holding cost."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {"csv_path": _CSV_ARG},
-            "required": ["csv_path"],
-        },
-    },
-    {
-        "name": "list_disqualified",
-        "description": (
-            "Show which suppliers were excluded by qualification rules (on-time "
-            "delivery, lead time, certifications) before price was considered, and "
-            "why. Use when the user asks why a supplier they expected is missing "
-            "from an award — the answer is usually a gate rather than price."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {"csv_path": _CSV_ARG},
-            "required": ["csv_path"],
-        },
-    },
-    {
-        "name": "set_award_grid",
-        "description": (
-            "Restrict awards to round percentage steps — 5 means every supplier "
-            "gets a multiple of 5% of the item, so splits look like 60/30/10 "
-            "rather than 37.13%. Re-solves and reports what changed.\n\n"
-            "Each award is the step rounded to a whole unit, so any step works on "
-            "any quantity: 5% of 333 units is 16.65, and the award lands on 16 or "
-            "17 with the part's total still exactly 333.\n\n"
-            "WHEN TO OFFER THIS: the buyer wants round-number splits, or a heavily "
-            "constrained model (many suppliers with minimum orders, price breaks "
-            "and one-off costs) is slow. The grid shrinks each supplier's choices "
-            "to 21 levels whatever the quantity. The p2clpfd CLI applies a 5% grid "
-            "by default; these MCP tools do not.\n\n"
-            "TELL THE USER THE TRADE. It is a different question, not a faster "
-            "route to the same answer: when the best split falls between steps "
-            "the award costs slightly more (about 0.4% in testing), and minimum "
-            "order quantities and price breaks do not follow the steps. Most "
-            "buyers award in round numbers anyway, so it usually costs nothing — "
-            "but say so rather than switching it on silently.\n\n"
-            "Step size must divide 100: use 1, 2, 4, 5, 10, 20, 25 or 50. A step "
-            "like 3 or 7 makes the model impossible, because the shares can never "
-            "add up to the whole quantity."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "csv_path": _CSV_ARG,
-                "increment_pct": {
-                    "type": "integer",
-                    "description": (
-                        "Award step as a percentage of each item's quantity. "
-                        "5 is the usual choice. Must divide 100."
-                    ),
-                },
-                "compare": {
-                    "type": "boolean",
-                    "description": (
-                        "Also solve without the grid and report the cost "
-                        "difference, so the user can see what the restriction "
-                        "costs before accepting it. Skip on a slow model — the "
-                        "unrestricted solve is the slow one."
-                    ),
-                },
-            },
-            "required": ["csv_path", "increment_pct"],
-        },
-    },
-    {
-        "name": "write_report",
-        "description": (
-            "Write the whole decision to one self-contained HTML file: the "
-            "verdict, the findings, the award, the negotiation agenda, any "
-            "scenarios, and the solver's own reasoning, stamped with the input "
-            "file's checksum. Reach for this whenever the answer has to outlive "
-            "the conversation — the user says they need to send it, share it, "
-            "present it, keep it, or defend the award later. Returns the path "
-            "and a summary, NOT the document: tell the user where the file is "
-            "and what it says. The file opens in any browser and prints to PDF."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "csv_path": _CSV_ARG,
-                "output_path": {
-                    "type": "string",
-                    "description": (
-                        "Absolute path to write the .html file to. Pick a "
-                        "sensible name next to the CSV unless the user says "
-                        "otherwise; an existing file is overwritten."
-                    ),
-                },
-                "include_trace": {
-                    "type": "boolean",
-                    "description": (
-                        "Include the step-by-step reasoning section. Default "
-                        "true. It costs a second, instrumented solve, so turn "
-                        "it off on a model that already solves slowly."
-                    ),
-                },
-                "scenarios": {
-                    "type": "array",
-                    "description": (
-                        "Optional what-ifs to include, same shape as "
-                        "compare_scenarios takes. A baseline is added for you."
-                    ),
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "name": {"type": "string"},
-                            "overrides": {"type": "array", "items": {"type": "object"}},
-                        },
-                        "required": ["name", "overrides"],
-                    },
-                },
-            },
-            "required": ["csv_path", "output_path"],
-        },
-    },
-    {
-        "name": "solve_trace",
-        "description": (
-            "Return an NDJSON trace of the solver's internal search: how each "
-            "constraint narrows the possible quantities, then the final award. "
-            "This is for explaining or debugging HOW the answer was reached — for "
-            "the answer itself use solve_allocation, which is far cheaper."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "csv_path": _CSV_ARG,
-                "max_cost": {"type": "integer", "description": "Optional cost ceiling."},
-            },
-            "required": ["csv_path"],
-        },
-    },
+        readOnlyHint=False,
+    ),
 ]
-
-# ── resources ─────────────────────────────────────────────────────────────
-
-# The CSV schema an agent must produce. Tool descriptions tell an agent WHICH
-# tool to call; this tells it what a valid input file looks like — the one
-# thing the tool schemas cannot carry, since every tool takes only a path.
-# Kept in sync with the CSV format section of README.md.
-CSV_SCHEMA = """\
-# P2CLPFD CSV schema
-
-One row per supplier-part pair. Every numeric value — costs included — must be
-a whole integer; the engine is integer-only, so a decimal like `unit_cost=4.2`
-is rejected at load. Scale to a finer unit if you need precision (quote cents,
-not dollars). Empty cells mean "no constraint" (unlimited / 0 / unrestricted).
-Suppliers and parts are auto-discovered from the rows — no separate declaration
-is needed.
-
-## Core columns
-
-| Column | Required | Description |
-|---|---|---|
-| part | yes | Part name. |
-| supplier | yes | Supplier name. |
-| demand | yes | Total demand for this part (repeat the same value on every row for the part). |
-| unit_cost | yes | Unit price, as a whole integer (quote cents if you need sub-unit precision). |
-| capacity | no | Max this supplier can provide of this part. |
-| moq | no | Minimum order quantity — this supplier takes 0 or at least this many. |
-| share_min | no | Min % of part demand this supplier must win. Any value above 0 forces the supplier into the award. |
-| share_max | no | Max % of part demand this supplier may win. |
-| share_increment | no | Award granularity for this part, % of demand (5 -> 60/30/10 splits), each award rounded to a whole unit. Must divide 100. Overrides the CLI's default 5% grid. |
-| noncost_adj | no | Per-unit TCO adjustment (+/-), e.g. a logistics or quality penalty. |
-| fixed_cost | no | One-time charge incurred only when this supplier is awarded the part. |
-| min_suppliers | no | Part must be split across at least N suppliers. |
-| max_suppliers | no | Part may use at most N suppliers. |
-| dual_source | no | Shorthand for min_suppliers = 2 (truthy value). |
-| global_capacity | no | This supplier's total output across all parts. |
-| global_share_cap | no | This supplier may not exceed this % of total awarded volume. |
-
-## Qualification gates (disqualify, they do not penalise)
-
-A supplier that fails a gate is removed before price is considered; no cost
-advantage buys them back in. Missing performance data also disqualifies — an
-unknown record is not a passing record.
-
-| Column | Description |
-|---|---|
-| otif | Supplier's on-time-in-full delivery %. |
-| min_otif | Global gate: below this OTIF, disqualified everywhere. |
-| lead_time | Quoted lead time for this part+supplier (days). |
-| max_lead_time | Per-part gate on lead time. |
-| certifications | Supplier's certs, semicolon-separated (iso9001;iatf16949). |
-| required_certs | Per-part required certs, semicolon-separated. |
-
-## Landed cost, rebates, routes, periods
-
-| Column | Description |
-|---|---|
-| region | Supplier's region (apac, eu, local, ...). |
-| fx_rate | FX multiplier as integer % for that region (105 = +5%). |
-| logistics_cost | Per-unit freight/customs for that region. |
-| rebate_threshold | Units across all parts needed to earn a rebate. |
-| rebate_pct | % off this supplier's entire spend once the threshold is met. |
-| route | Group name for a shared corridor (hormuz, atlantic, ...). |
-| route_capacity | Ceiling on that route's combined volume. |
-| route_share_cap | That route's combined volume as a max % of demand. |
-| period | Period number; demand/capacity then apply to that period. |
-| holding_cost | Per-unit-per-period cost of carrying inventory. |
-
-Landed unit cost is `invoice x fx / 100 + logistics`, so the solver optimizes
-cost to your dock, not invoice price. A route caps a set of suppliers at once —
-what a shipping chokepoint or a single border crossing actually is, which no
-per-supplier cap can express.
-
-## Minimal example
-
-```csv
-part,supplier,demand,unit_cost,capacity,dual_source
-part1,supplier2,250,13,150,1
-part1,supplier3,250,45,,1
-```
-"""
-
-RESOURCES = [
-    {
-        "uri": CSV_SCHEMA_URI,
-        "name": "CSV schema",
-        "description": (
-            "Full column reference for the procurement CSV every tool reads: "
-            "which columns are required, what the optional constraint columns "
-            "mean, and a minimal example. Read this before writing or editing "
-            "a CSV to hand to solve_allocation, get_advice, or any other tool."
-        ),
-        "mimeType": "text/markdown",
-    },
-]
-
-# ── tool dispatch ─────────────────────────────────────────────────────────
-
-_solver: Solver | None = None
+_SCHEMAS = {t["name"]: t["inputSchema"] for t in TOOLS}
 
 
-def _get_solver() -> Solver:
+class ToolError(P2CLPFDError):
+    """A call the agent can correct."""
+
+
+_solver: Optional[Solver] = None
+
+
+def _load(args: dict) -> Solver:
+    """
+    The event the call names. Every call says which data it means, so an
+    answer can never be about a file from three questions ago.
+    """
     global _solver
     if _solver is None:
         _solver = Solver()
+    given = [k for k in _DATA if args.get(k)]
+    if len(given) != 1:
+        raise ToolError("give the data as exactly one of: file, rows, csv_text"
+                        + (f" (got {' and '.join(given)})" if given else ""))
+    if given[0] == "file":
+        _solver.load(os.path.expanduser(args["file"]))
+    elif given[0] == "rows":
+        _solver.load_rows(args["rows"])
+    else:
+        _solver.load_text(args["csv_text"])
+    _solver.time_limit = float(args.get("time_limit") or DEFAULT_TIME_LIMIT)
+    _solver.set_award_grid(args.get("increment_pct"))
     return _solver
 
 
-def _text(payload: Any) -> dict:
-    """Wrap a result as MCP text content."""
-    body = payload if isinstance(payload, str) else json.dumps(payload, indent=2, default=str)
-    return {"content": [{"type": "text", "text": body}]}
-
-
-def _error(message: str) -> dict:
-    return {"content": [{"type": "text", "text": message}], "isError": True}
-
-
-def _loaded(args: dict) -> Solver:
-    """
-    Load the requested CSV, raising on failure.
-
-    Every tool re-loads: agents call these in any order and a stale fact
-    base from a previous file would answer confidently about the wrong data.
-    """
-    solver = _get_solver()
-    solver.load_csv(args.get("csv_path", ""))
-    return solver
-
-
-def _tool_get_advice(args: dict) -> dict:
-    solver = _loaded(args)
-    step = args.get("sensitivity_step", 1)
-    return _text(solver.advise(sensitivity_step=step))
-
-
-def _tool_solve_allocation(args: dict) -> dict:
-    solver = _loaded(args)
-    result = solver.solve(max_cost=args.get("max_cost"))
-    if result is None:
-        return _text({
-            "status": "infeasible",
-            "message": (
-                "No award satisfies every rule. Call validate_data to find the "
-                "impossible rule, or get_advice for a diagnosis in plain language."
-            ),
-        })
-    return _text(result)
-
-
-def _tool_validate_data(args: dict) -> dict:
-    solver = _loaded(args)
-    return _text(solver.validate())
-
-
-def _tool_read_rules(args: dict) -> dict:
-    solver = _loaded(args)
-    return _text(solver.rules())
-
-
-def _tool_analyze_sensitivity(args: dict) -> dict:
-    solver = _loaded(args)
-    return _text(solver.sensitivity(step=args.get("step", 1)))
-
-
-def _tool_compare_scenarios(args: dict) -> dict:
-    solver = _loaded(args)
-    return _text(solver.compare_scenarios(args.get("scenarios", [])))
-
-
-def _tool_solve_multiperiod(args: dict) -> dict:
-    solver = _loaded(args)
-    plan = solver.solve_multiperiod()
-    if plan is None:
-        return _text({
-            "status": "infeasible",
-            "message": (
-                "No multi-period plan exists. Check the CSV has a 'period' column "
-                "and that capacity across the whole horizon can cover demand."
-            ),
-        })
-    return _text(plan)
-
-
-def _tool_list_disqualified(args: dict) -> dict:
-    solver = _loaded(args)
-    excluded = solver.disqualified()
-    if not excluded:
-        return _text({
-            "excluded": [],
-            "message": "No supplier is excluded by qualification rules.",
-        })
-    return _text({"excluded": excluded})
-
-
-def _tool_set_award_grid(args: dict) -> dict:
-    pct = args.get("increment_pct")
-    if not isinstance(pct, int) or pct <= 0 or 100 % pct != 0:
-        return _error(
-            f"Award step must divide 100 — {pct} does not, so the shares could "
-            f"never add up to the whole quantity. Use 1, 2, 4, 5, 10, 20, 25 or 50."
-        )
-
-    solver = _loaded(args)
-    baseline = None
-    if args.get("compare"):
-        baseline = solver.solve()
-
-    result = solver.solve_with_grid(pct)
-    if result is None:
-        return _text({
-            "status": "infeasible",
-            "message": (
-                f"No award is possible on a {pct}% grid. A share band, "
-                f"minimum order or capacity limit probably falls between the "
-                f"{pct}% steps (a 12-13% band has no 5% level). Try a finer "
-                f"step, or drop the grid."
-            ),
-        })
-
-    payload = {"status": "ok", "increment_pct": pct, "tco": result["tco"],
-               "allocations": result["allocations"]}
-    if baseline:
-        extra = result["tco"] - baseline["tco"]
-        payload["comparison"] = {
-            "unrestricted_tco": baseline["tco"],
-            "grid_tco": result["tco"],
-            "extra_cost": extra,
-            "extra_cost_pct": round(extra * 100 / baseline["tco"], 3)
-                              if baseline["tco"] else 0,
-            "say_to_user": (
-                f"Rounding awards to {pct}% steps costs {extra:,} more "
-                f"({extra * 100 / baseline['tco']:.2f}%)."
-                if extra > 0 else
-                f"Rounding awards to {pct}% steps costs nothing — the best "
-                f"split already lands on the grid."
-            ),
-        }
-    return _text(payload)
-
-
-def _tool_solve_trace(args: dict) -> dict:
-    solver = _loaded(args)
-    return _text(solver.solve_trace(max_cost=args.get("max_cost"))["trace"])
-
-
-def _tool_write_report(args: dict) -> dict:
-    """
-    Render the report to disk and hand back only a summary.
-
-    Returning the document itself would spend thousands of tokens on markup
-    the agent must not read aloud anyway — the point of this tool is that the
-    user gets a file. So the reply is the path plus enough to talk about it.
-    """
-    from . import report as _report
-
-    output_path = args.get("output_path", "")
-    if not output_path:
-        return _error("write_report needs an output_path to write the file to.")
-
-    solver = _loaded(args)
-    scenarios = args.get("scenarios")
-    if scenarios:
-        scenarios = [{"name": "baseline", "overrides": []}] + list(scenarios)
-
-    payload = _report.build(
-        solver,
-        args.get("csv_path", ""),
-        scenarios=scenarios,
-        include_trace=args.get("include_trace", True),
-    )
-    try:
-        with open(output_path, "w", encoding="utf-8") as fh:
-            fh.write(_report.render_html(payload))
-    except OSError as exc:
-        return _error(f"Could not write {output_path}: {exc}")
-
-    return _text({
-        "status": "ok",
-        "written_to": output_path,
-        "tco": payload["tco"],
-        "verdict": payload["verdict"],
-        "finding_count": len(payload["findings"]),
-        "source_sha256": payload["source"]["sha256"],
-        "say_to_user": (
-            f"The full write-up is at {output_path} — open it in a browser, "
-            "and print to PDF if it needs to be attached to something. It "
-            "carries the award, what to watch, where to negotiate, and the "
-            "solver's reasoning, stamped with the checksum of the data it "
-            "came from."
-        ),
-    })
-
-
-_HANDLERS = {
-    "get_advice": _tool_get_advice,
-    "solve_allocation": _tool_solve_allocation,
-    "validate_data": _tool_validate_data,
-    "read_rules": _tool_read_rules,
-    "analyze_sensitivity": _tool_analyze_sensitivity,
-    "compare_scenarios": _tool_compare_scenarios,
-    "solve_multiperiod": _tool_solve_multiperiod,
-    "list_disqualified": _tool_list_disqualified,
-    "set_award_grid": _tool_set_award_grid,
-    "solve_trace": _tool_solve_trace,
-    "write_report": _tool_write_report,
+_NO_AWARD = {
+    "status": "infeasible",
+    "say_to_user": "No award satisfies every rule.",
+    "next": "Call diagnose for the changes that would make one possible.",
 }
+
+
+def _brief(award: dict, parts: Optional[list] = None) -> dict:
+    """An award that fits in a conversation, with the proof in words."""
+    listed = award["allocations"]
+    if parts:
+        listed = [a for a in listed if a["part"] in set(parts)]
+        missing = set(parts) - {a["part"] for a in listed}
+        if missing:
+            raise ToolError(f"no such part: {', '.join(sorted(missing))}")
+    out = {**award, "allocations": listed[:MOST_PARTS], "proof": proof(award)}
+    if len(listed) > MOST_PARTS:
+        out["parts_not_listed"] = len(listed) - MOST_PARTS
+        out["next"] = "Pass parts to see particular ones, or write_report for all of them."
+    return out
+
+
+def _get_advice(args: dict) -> dict:
+    from .report import _award_summary
+
+    full = _load(args).assess()
+    out = dict(full["advice"])
+    for finding in out["findings"]:
+        if len(json.dumps(finding["detail"])) > 2000:
+            finding["detail"] = {"omitted": "too long to list here"}
+    if full["solution"]:
+        summary = _award_summary(full["solution"])
+        out.update(status="ok", proof=proof(full["solution"]), spend_by_supplier=summary["suppliers"][:MOST_PARTS])
+    else:
+        out["status"] = "timed_out" if full["timed_out"] else "infeasible"
+    return out
+
+
+def _solve_allocation(args: dict) -> dict:
+    solver = _load(args)
+    award = solver.solve(args.get("max_cost"), changes=args.get("changes"))
+    if award is not None:
+        return _brief(award, args.get("parts"))
+    if args.get("max_cost") is not None:
+        cheapest = solver.solve(changes=args.get("changes"))
+        if cheapest:
+            return {"status": "over_budget", "cheapest_tco": cheapest["tco"],
+                    "say_to_user": f"The cheapest legal award costs {money(cheapest['tco'])}, over the budget of "
+                                   f"{money(args['max_cost'])}."}
+    return dict(_NO_AWARD)
+
+
+def _explain_supplier(args: dict) -> dict:
+    from .cli import _render_why
+
+    answer = _load(args).why(args["supplier"], args["part"], share_pct=args.get("share_pct"), qty=args.get("qty"))
+    if answer["status"] == "infeasible":
+        return dict(_NO_AWARD)
+    return {**answer, "say_to_user": " ".join(_render_why(answer, args["supplier"], args["part"]).split("\n")).strip()}
+
+
+def _price_targets(args: dict) -> dict:
+    report = _load(args).targets(args.get("supplier"), args.get("part"), limit=args.get("limit", 25))
+    return report if report["status"] == "ok" else dict(_NO_AWARD)
+
+
+def _analyze_sensitivity(args: dict) -> dict:
+    report = _load(args).sensitivity(args.get("step"))
+    if report["status"] != "ok":
+        return dict(_NO_AWARD)
+    levers = report["negotiation_levers"]
+    report["negotiation_levers"] = levers[:MOST_PARTS]
+    report["worth_nothing"] = sum(1 for lever in levers if lever["savings"] == 0)
+    del report["binding_constraints"]  # the same rules, without their price
+    return report
+
+
+def _compare_scenarios(args: dict) -> dict:
+    base = [{"name": "as it is", "changes": []}]
+    report = _load(args).compare_scenarios([*base, *args["scenarios"]])
+    if args.get("include_awards"):
+        report["results"] = [_brief(r) if "allocations" in r else r for r in report["results"]]
+    else:
+        report["results"] = [
+            {k: v for k, v in r.items() if k in ("name", "status", "tco", "optimal", "note")} for r in report["results"]
+        ]
+    return report
+
+
+def _diagnose(args: dict) -> dict:
+    report = _load(args).diagnose()
+    groups = report.get("parts") or ([report] if "fixes" in report else [])
+    for group in groups:
+        for row in group["fixes"]:
+            row["say_to_user"] = fix(row)
+    if report["status"] == "feasible":
+        report["say_to_user"] = "An award is possible, so nothing needs fixing."
+    return report
+
+
+def _solve_multiperiod(args: dict) -> dict:
+    plan = _load(args).solve_multiperiod()
+    return {**plan, "proof": proof(plan)} if plan else {
+        "status": "infeasible",
+        "say_to_user": "No plan covers demand in every period, even buying ahead.",
+    }
+
+
+def _solve_trace(args: dict) -> dict:
+    trace = _load(args).solve_trace()
+    wanted = set(args.get("parts") or trace["parts"][:MOST_PARTS])
+    for phase in trace["phases"]:
+        phase["vars"] = [v for v in phase["vars"] if v["part"] in wanted]
+    return trace
+
+
+def _write_report(args: dict) -> dict:
+    from . import report
+
+    path = os.path.expanduser(args["output_path"])
+    if os.path.exists(path) and not args.get("overwrite"):
+        raise ToolError(f"{path} already exists. Choose another name, or pass overwrite if the user agrees.")
+    scenarios = [{"name": "as it is", "changes": []}, *args["scenarios"]] if args.get("scenarios") else None
+    payload = report.build(_load(args), args["file"], scenarios=scenarios)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(report.render_html(payload))
+    return {
+        "status": "ok", "written_to": path, "tco": payload["tco"], "verdict": payload["verdict"],
+        "source_sha256": payload["source"]["sha256"],
+        "say_to_user": f"The full write-up is at {path}. It opens in any browser and prints to PDF.",
+    }
+
+
+_HANDLERS: dict[str, Callable[[dict], dict]] = {
+    "get_advice": _get_advice,
+    "solve_allocation": _solve_allocation,
+    "explain_supplier": _explain_supplier,
+    "price_targets": _price_targets,
+    "analyze_sensitivity": _analyze_sensitivity,
+    "compare_scenarios": _compare_scenarios,
+    "diagnose": _diagnose,
+    "validate_data": lambda args: _load(args).validate(),
+    "read_rules": lambda args: _load(args).rules(),
+    "solve_multiperiod": _solve_multiperiod,
+    "solve_trace": _solve_trace,
+    "write_report": _write_report,
+}
+
+# ── the column reference ──────────────────────────────────────────────────
+
+_SCOPES = {
+    "key": "names the quote", "pair": "this supplier on this part", "part": "the part", "supplier": "the supplier, everywhere",
+    "region": "the supplier's region", "route": "the supplier's route", "event": "everyone", "period": "the row",
+}
+
+
+def column_reference() -> str:
+    """The columns as Markdown, generated from what the loader accepts."""
+    lines = [
+        "# P2CLPFD columns", "",
+        "One row per supplier and part. Only part, supplier, demand and unit_cost are needed. An empty cell means "
+        "no limit. Capitals, spaces and underscores in headings do not matter.", "",
+        "| Column | Applies to | Meaning | Also read as |", "|---|---|---|---|",
+    ]
+    lines += [
+        f"| {name} | {_SCOPES[c.scope]} | {c.help} | {', '.join(c.aliases) or ''} |" for name, c in COLUMNS.items()
+    ]
+    lines += [
+        "", "Landed unit cost is unit_cost x fx_rate + logistics_cost + noncost_adj. The solver minimises landed cost "
+        "plus one-off charges, less rebates.", "",
+        "```csv", "part,supplier,demand,unit_cost,capacity,dual_source", "valve,acme,250,13.50,150,yes",
+        "valve,borex,250,14.20,,", "```", "",
+    ]
+    return "\n".join(lines)
+
+
+_RESOURCES = [{
+    "uri": SCHEMA_URI, "name": "columns", "title": "Input columns", "mimeType": "text/markdown",
+    "description": "Every column a quote file or a rows argument can have. Read it before building or fixing one.",
+}]
 
 # ── JSON-RPC ──────────────────────────────────────────────────────────────
 
 
-def _handle_initialize(_params: dict) -> dict:
+class _RpcError(Exception):
+    def __init__(self, code: int, message: str, data: Any = None) -> None:
+        super().__init__(message)
+        self.body = {"code": code, "message": message, **({"data": data} if data is not None else {})}
+
+
+def _call(params: dict) -> dict:
+    name, args = params.get("name"), params.get("arguments") or {}
+    if name not in _HANDLERS:
+        raise _RpcError(-32602, f"Unknown tool: {name}")
+    # What the agent got wrong comes back as a result it can read and act on,
+    # not as a protocol failure.
+    try:
+        if not isinstance(args, dict):
+            raise ToolError("arguments must be an object")
+        if "csv_path" in args:  # what this argument was called before 1.0
+            args = {**args, "file": args["csv_path"]}
+            del args["csv_path"]
+        schema = _SCHEMAS[name]
+        unknown = sorted(set(args) - set(schema["properties"]))
+        missing = [k for k in schema["required"] if args.get(k) in (None, "", [])]
+        if unknown:
+            raise ToolError(f"{name} has no argument {unknown[0]!r}. It takes: {', '.join(schema['properties'])}")
+        if missing:
+            raise ToolError(f"{name} needs {' and '.join(missing)}")
+        payload = _HANDLERS[name](args)
+    except (P2CLPFDError, OSError, TypeError, ValueError) as exc:
+        return {"content": [{"type": "text", "text": f"Error: {exc}"}], "isError": True}
+    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return {"content": [{"type": "text", "text": text}], "structuredContent": payload, "isError": False}
+
+
+def _initialize(params: dict) -> dict:
+    asked = params.get("protocolVersion")
     return {
-        "protocolVersion": PROTOCOL_VERSION,
-        "capabilities": {"tools": {}, "resources": {}},
-        "serverInfo": {"name": "p2clpfd", "version": __version__},
+        "protocolVersion": asked if asked in LEGACY else LEGACY[0],
+        "capabilities": CAPABILITIES, "serverInfo": INFO, "instructions": INSTRUCTIONS,
     }
 
 
-def _handle_tools_list(_params: dict) -> dict:
-    return {"tools": TOOLS}
+def _read_resource(params: dict) -> dict:
+    if params.get("uri") != SCHEMA_URI:
+        raise _RpcError(-32602, f"Unknown resource: {params.get('uri')}")
+    return {"contents": [{"uri": SCHEMA_URI, "mimeType": "text/markdown", "text": column_reference()}]}
 
 
-def _handle_resources_list(_params: dict) -> dict:
-    return {"resources": RESOURCES}
+_METHODS: dict[str, Callable[[dict], dict]] = {
+    "initialize": _initialize,
+    "ping": lambda _params: {},
+    "server/discover": lambda _params: {
+        "supportedVersions": [MODERN, *LEGACY], "capabilities": CAPABILITIES, "instructions": INSTRUCTIONS,
+    },
+    "tools/list": lambda _params: {"tools": TOOLS},
+    "tools/call": _call,
+    "resources/list": lambda _params: {"resources": _RESOURCES},
+    "resources/templates/list": lambda _params: {"resourceTemplates": []},
+    "resources/read": _read_resource,
+}
+_CACHEABLE = {"server/discover", "tools/list", "resources/list", "resources/templates/list", "resources/read"}
 
 
-def _handle_resources_read(params: dict) -> dict:
-    uri = params.get("uri", "")
-    if uri == CSV_SCHEMA_URI:
-        return {"contents": [{
-            "uri": uri,
-            "mimeType": "text/markdown",
-            "text": CSV_SCHEMA,
-        }]}
-    raise ValueError(f"Unknown resource: {uri}")
-
-
-def _handle_tools_call(params: dict) -> dict:
-    name = params.get("name", "")
-    args = params.get("arguments", {}) or {}
-
-    handler = _HANDLERS.get(name)
-    if handler is None:
-        return _error(f"Unknown tool: {name}")
-
-    # Tool-level failures are reported as isError content rather than a
-    # JSON-RPC error, so the agent can read the reason and correct itself
-    # instead of seeing the whole call fail.
+def handle(message: Any) -> Optional[dict]:
+    """Answer one JSON-RPC message. None when it needs no answer."""
+    if not isinstance(message, dict) or not isinstance(message.get("method"), str):
+        if isinstance(message, dict) and ("result" in message or "error" in message):
+            return None  # a reply to something this server never asks
+        return _reply(None, error={"code": -32600, "message": "Invalid request"})
+    if "id" not in message:
+        return None  # a notification
+    method, params = message["method"], message.get("params") or {}
     try:
-        return handler(args)
-    except FileNotFoundError as exc:
-        return _error(f"CSV not found: {exc}")
-    except ValueError as exc:
-        return _error(str(exc))
-    except Exception as exc:
-        return _error(f"{type(exc).__name__}: {exc}")
+        if not isinstance(params, dict):
+            raise _RpcError(-32602, "params must be an object")
+        version = (params.get("_meta") or {}).get(_META + "protocolVersion")
+        if version is not None and version != MODERN and version not in LEGACY:
+            raise _RpcError(-32022, "Unsupported protocol version",
+                            {"supported": [MODERN, *LEGACY], "requested": version})
+        if method not in _METHODS:
+            raise _RpcError(-32601, f"Method not found: {method}")
+        result = _METHODS[method](params)
+        if version == MODERN or method == "server/discover":
+            result = {"resultType": "complete", **result, "_meta": {_META + "serverInfo": INFO}}
+            if method in _CACHEABLE:
+                result.update(ttlMs=3_600_000, cacheScope="public")
+        return _reply(message["id"], result=result)
+    except _RpcError as exc:
+        return _reply(message["id"], error=exc.body)
+    except Exception as exc:  # a bug here must not take the session down
+        return _reply(message["id"], error={"code": -32603, "message": f"{type(exc).__name__}: {exc}"})
 
 
-def _handle_request(msg: dict) -> dict | None:
-    """Handle one JSON-RPC request. Returns None for notifications."""
-    method = msg.get("method", "")
-    msg_id = msg.get("id")
-
-    try:
-        if method == "initialize":
-            result = _handle_initialize(msg.get("params", {}))
-        elif method == "tools/list":
-            result = _handle_tools_list(msg.get("params", {}))
-        elif method == "tools/call":
-            result = _handle_tools_call(msg.get("params", {}))
-        elif method == "resources/list":
-            result = _handle_resources_list(msg.get("params", {}))
-        elif method == "resources/read":
-            result = _handle_resources_read(msg.get("params", {}))
-        elif method.startswith("notifications/"):
-            return None
-        else:
-            return {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "error": {"code": -32601, "message": f"Method not found: {method}"},
-            }
-        return {"jsonrpc": "2.0", "id": msg_id, "result": result}
-
-    except Exception as exc:
-        return {
-            "jsonrpc": "2.0",
-            "id": msg_id,
-            "error": {"code": -32603, "message": str(exc), "data": format_exc()},
-        }
+def _reply(msg_id: Any, **body: Any) -> dict:
+    return {"jsonrpc": "2.0", "id": msg_id, **body}
 
 
 def serve() -> None:
-    """Run the MCP server on stdio."""
-    # Unbuffered I/O is required by the MCP stdio transport.
-    sys.stdin = open(sys.stdin.fileno(), "r", encoding="utf-8", closefd=False)
-    sys.stdout = open(sys.stdout.fileno(), "w", encoding="utf-8", closefd=False)
-    sys.stdout.reconfigure(line_buffering=True)
-
+    """Answer requests on stdin until it closes."""
+    for stream in (sys.stdin, sys.stdout):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", newline="\n")
     for line in sys.stdin:
-        line = line.strip()
-        if not line:
+        if not line.strip():
             continue
         try:
-            msg = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-
-        response = _handle_request(msg)
-        if response is not None:
-            sys.stdout.write(json.dumps(response) + "\n")
+            message = json.loads(line)
+        except json.JSONDecodeError as exc:
+            answer: Optional[dict] = _reply(None, error={"code": -32700, "message": f"Parse error: {exc}"})
+        else:
+            answer = handle(message)
+        if answer is not None:
+            sys.stdout.write(json.dumps(answer, ensure_ascii=False) + "\n")
             sys.stdout.flush()
 
 

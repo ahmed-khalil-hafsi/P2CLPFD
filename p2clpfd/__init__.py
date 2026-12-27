@@ -1,29 +1,18 @@
 """
-P2CLPFD — Procurement Allocation Optimizer
+P2CLPFD: the cheapest award that follows your sourcing rules, with the proof.
 
-A constraint-based allocation engine for procurement professionals.
-Minimizes Total Cost of Ownership (TCO) across multiple parts and suppliers
-subject to capacity, MOQ, sourcing strategy, risk, and pricing constraints.
-
-Requires SWI-Prolog installed on the system.
-
-Usage:
     from p2clpfd import Solver
 
-    s = Solver()
-    s.load_csv("quotes.csv")
-    result = s.solve()
-    print(result["tco"])  # 19534
+    s = Solver("quotes.csv")
+    s.solve()["tco"]                                  # 19534
+    s.why("supplier1", "part2")["winning_quote"]      # what would win it
+    s.advise()["verdict"]                             # what to do next
 
-    result = s.solve(max_cost=15000)  # None if infeasible
-
-    results = s.compare_scenarios([
-        {"name": "baseline", "overrides": []},
-        {"name": "price_up", "overrides": [{"cost_delta": ["supplier2", "part1", 10]}]},
-    ])
+The engine is written in Prolog and needs SWI-Prolog 9.0 or newer.
 """
 
+from .errors import DataError, EngineError, P2CLPFDError, SolveTimeout, SwiPrologNotFound
 from .solver import Solver
 
-__version__ = "0.1.0rc1"
-__all__ = ["Solver"]
+__version__ = "1.0.0"
+__all__ = ["DataError", "EngineError", "P2CLPFDError", "Solver", "SolveTimeout", "SwiPrologNotFound"]

@@ -1,31 +1,23 @@
 """
-P2CLPFD command line interface.
+The command line.
 
-Two audiences share one entry point. A category manager runs `p2clpfd advise
-quotes.csv` and reads sentences. An agent runs the same command with `--json`
-and gets the structured findings. Neither is a second-class citizen: the JSON
-is the same data the tables are rendered from, so they can never disagree.
+    p2clpfd quotes.csv                       the award and what to do about it
+    p2clpfd solve quotes.csv                 just the award
+    p2clpfd why quotes.csv TI ABC            why did TI (not) win ABC?
+    p2clpfd targets quotes.csv               what would each loser have to quote?
+    p2clpfd sensitivity quotes.csv           which rules cost money?
+    p2clpfd whatif quotes.csv "supplier=TI unit_cost=+10%"
+    p2clpfd diagnose quotes.csv              no award possible: what would fix it?
+    p2clpfd report quotes.csv -o award.html  the decision as a document
+    p2clpfd mcp                              the same, for agents
 
-    p2clpfd solve quotes.csv                 cheapest legal award
-    p2clpfd advise quotes.csv                award + what to do about it
-    p2clpfd rules quotes.csv                 what did it understand?
-    p2clpfd validate quotes.csv              is this data fit to decide on?
-    p2clpfd sensitivity quotes.csv           where should I negotiate?
-    p2clpfd scenarios quotes.csv -s ...      what if?
-    p2clpfd multiperiod quotes.csv           allocate across periods
-    p2clpfd trace quotes.csv                 how the solver got there
-    p2clpfd report quotes.csv -o award.html  the whole decision, as a document
-    p2clpfd mcp                              serve over MCP for agents
+Everything takes --json, and - instead of a file reads CSV from stdin.
 
-Awards are restricted to whole 5% steps of demand by default, because an
-unbounded model does not finish otherwise. `--increment 0` searches every
-quantity; `--increment N` sets a different step. Runs that used a grid say
-so on stderr, since "optimal on a 5% grid" is a smaller claim than optimal.
-
-Exit codes are meaningful, so this composes in a shell:
-    0  success
-    1  no feasible award, or validation found an error
-    2  bad usage / unreadable input
+Exit codes:
+    0  answered
+    1  no award is possible, or validate found an error
+    2  bad usage, unreadable input, or SWI-Prolog is missing
+    3  the time limit passed before any award was found
 """
 
 from __future__ import annotations
@@ -35,21 +27,20 @@ import json
 import os
 import shlex
 import sys
+from pathlib import Path
 from typing import Any, Optional
+
+from . import __version__
+from .errors import DataError, EngineError, SolveTimeout, SwiPrologNotFound
+from .solver import DEFAULT_TIME_LIMIT, Solver
+from .text import fix, limit, listed, money, percent, price, proof, rule_name, units
 
 EXIT_OK = 0
 EXIT_NO_ANSWER = 1
 EXIT_BAD_INPUT = 2
+EXIT_TIMEOUT = 3
 
-# ── presentation helpers ──────────────────────────────────────────────────
-#
-# Deliberately dependency-free: this has to run anywhere SWI-Prolog runs,
-# and a procurement laptop is not always allowed to pip install a table
-# renderer.
-
-
-def _money(n: Any) -> str:
-    return f"{round(n):,}" if isinstance(n, (int, float)) else str(n)
+# ── presentation ──────────────────────────────────────────────────────────
 
 
 def _table(rows: list[list[str]], headers: list[str]) -> str:
@@ -87,263 +78,217 @@ def _heading(text: str) -> str:
     return f"\n{text}\n{'=' * len(text)}"
 
 
-def _emit_json(payload: Any) -> None:
-    json.dump(payload, sys.stdout, indent=2, default=str)
-    sys.stdout.write("\n")
+def _signed(value: float) -> str:
+    return ("+" if value >= 0 else "-") + money(abs(value))
 
 
-# ── solver plumbing ───────────────────────────────────────────────────────
+def _out(text: str) -> None:
+    sys.stdout.write(text if text.endswith("\n") else text + "\n")
 
 
-def _grid_note(info: dict) -> str:
-    """
-    Say what the award grid did, or say nothing.
-
-    A grid changes the answer — it is optimal *on the grid*, which is not
-    the same claim as optimal. Since it is on by default, a run that used
-    one has to admit it, or the tool overstates what it proved.
-    """
-    requested = (info or {}).get("requested")
-    per_part = (info or {}).get("per_part") or {}
-    if not requested and not per_part:
-        return ""
-    lines = []
-    if requested:
-        lines.append(
-            f"note: awards split volume in {requested}% steps, rounded to "
-            f"whole units — optimal on that grid, not proven optimal overall."
-        )
-    if per_part:
-        which = ", ".join(f"{k} {v}%" for k, v in sorted(per_part.items()))
-        lead = "      " if requested else "note: "
-        lines.append(f"{lead}steps set in the file itself: {which}.")
-    if requested:
-        lines.append("      use --increment 0 to search every quantity.")
-    return "\n".join(lines) + "\n"
+def _show(args: argparse.Namespace, payload: Any, text: str) -> None:
+    """The same answer, as JSON for a program or as text for a person."""
+    _out(json.dumps(payload, indent=2, ensure_ascii=False) if args.json else text)
 
 
-#: The solver the current command loaded; main() reads its grid state
-#: once the command has run, since only then is it known whether the
-#: default grid had to be dropped.
-_ACTIVE_SOLVER = None
-
-
-def _dropped_grid_note(solver) -> str:
-    grid = getattr(solver, "award_grid", None) or {}
-    if not grid.get("dropped"):
-        return ""
-    return (
-        f"note: no award fits whole {grid['requested']}% steps under these "
-        f"rules, so every quantity was searched instead — the award above "
-        f"is proven optimal, not just optimal on a grid.\n"
-    )
-
-
-def _load(args, announce_grid: bool = True):
-    """
-    Build a Solver with the CSV loaded and the award grid applied.
-
-    Takes the parsed args rather than a bare path so every command picks
-    up --increment without each one remembering to.
-    """
-    path = args.csv if hasattr(args, "csv") else args
-    try:
-        from .solver import Solver
-    except ImportError as exc:  # janus-swi / SWI-Prolog missing
-        sys.stderr.write(
-            f"error: cannot load the solver ({exc}).\n"
-            "P2CLPFD needs SWI-Prolog and janus-swi. See INSTALL.md.\n"
-        )
-        raise SystemExit(EXIT_BAD_INPUT)
-
-    solver = Solver()
-    try:
-        solver.load_csv(path)
-    except Exception as exc:
-        sys.stderr.write(f"error: could not load {path}: {exc}\n")
-        raise SystemExit(EXIT_BAD_INPUT)
-
-    increment = getattr(args, "increment", None) if hasattr(args, "csv") else None
-    try:
-        solver.award_grid = solver.set_award_grid(increment)
-    except ValueError as exc:
-        sys.stderr.write(f"error: {exc}\n")
-        raise SystemExit(EXIT_BAD_INPUT)
-    if announce_grid:
-        # Only commands that produce an award have a claim to qualify.
-        sys.stderr.write(_grid_note(solver.award_grid))
-    global _ACTIVE_SOLVER
-    _ACTIVE_SOLVER = solver
+def _load(args: argparse.Namespace) -> Solver:
+    solver = Solver(time_limit=getattr(args, "time_limit", DEFAULT_TIME_LIMIT))
+    if args.file == "-":
+        solver.load_text(sys.stdin.read())
+    else:
+        solver.load(args.file, sheet=args.sheet)
+    if getattr(args, "increment", None):
+        solver.set_award_grid(args.increment)
     return solver
 
 
-# ── rendering per command ─────────────────────────────────────────────────
+# ── rendering ─────────────────────────────────────────────────────────────
 
 
-def _render_allocation(result: dict) -> str:
-    out = [_heading(f"Optimal award — total cost {_money(result['tco'])}")]
-    for part in result.get("allocations", []):
+def _render_award(award: dict, grid: dict) -> str:
+    out = [_heading(f"Award: total cost {money(award['tco'])}")]
+    for part in award["allocations"]:
         rows = [
-            [
-                s["supplier"],
-                s["qty"],
-                _money(s.get("unit_cost", 0)),
-                _money(s.get("subtotal", 0)),
-                _money(s["fixed_cost"]) if s.get("fixed_cost") else "",
-            ]
-            for s in part.get("suppliers", [])
-            if s.get("qty", 0) > 0
+            [s["supplier"], units(s["qty"]), price(s["unit_cost"]), money(s["subtotal"]),
+             money(s["fixed_cost"]) if s["fixed_cost"] else ""]
+            for s in part["suppliers"]
         ]
-        out.append(f"\n{part['part']}")
-        out.append(_table(rows, ["supplier", "qty", "unit", "subtotal", "one-off"]))
+        headers = ["supplier", "qty", "unit", "subtotal", "one-off"]
+        if not any(row[-1] for row in rows):
+            rows, headers = [row[:-1] for row in rows], headers[:-1]
+        out += [f"\n{part['part']}", _table(rows, headers)]
+    for rebate in award.get("rebates", []):
+        out.append(f"\n{rebate['supplier']}'s {percent(rebate['pct'])} rebate is earned: -{money(rebate['saving'])}")
+    steps = set(grid["per_part"].values()) | ({grid["requested"]} if grid["requested"] else set())
+    claim = proof(award)
+    if steps:
+        claim += f" Awards are limited to steps of {'/'.join(percent(s) for s in sorted(steps))}."
+    out.append(f"\n{claim} ({award['seconds']:.2f}s)")
     return "\n".join(out)
 
 
-def _render_findings(findings: list[dict]) -> str:
-    marks = {
-        "critical": "!!",
-        "warning": " !",
-        "opportunity": " +",
-        "info": "  ",
-    }
-    lines = []
-    for f in findings:
-        lines.append(f"{marks.get(f['severity'], '  ')} {f['say_to_user']}")
-    return "\n".join(lines) if lines else "  (nothing worth flagging)"
+_MARKS = {"critical": "!!", "warning": " !", "opportunity": " +", "info": "  "}
+
+
+def _render_advice(advice: dict) -> str:
+    lines = [_heading("Verdict"), advice["verdict"]]
+    if advice["findings"]:
+        lines.append(_heading("What to look at"))
+        lines += [f"{_MARKS.get(f['severity'], '  ')} {f['say_to_user']}" for f in advice["findings"]]
+    return "\n".join(lines)
 
 
 def _render_validation(report: dict) -> str:
-    status = report.get("status", "unknown")
     headline = {
-        "ok": "Data looks fit to decide on.",
-        "warning": "Data is usable but something looks unintended.",
-        "error": "Do not trust a result from this data until it is fixed.",
-    }.get(status, status)
-    out = [_heading(f"Validation — {headline}")]
-    issues = report.get("issues", [])
-    if not issues:
-        out.append("  No issues found.")
-    else:
-        for issue in issues:
-            out.append(f"  [{issue['severity']}] {issue['message']}")
-    return "\n".join(out)
+        "ok": "the data is fit to decide on.",
+        "warning": "usable, but something looks unintended.",
+        "error": "do not trust a result until this is fixed.",
+    }[report["status"]]
+    lines = [_heading(f"Data check: {headline}")]
+    lines += [f"  [{i['severity']}] {i['message']}" for i in report["issues"]] or ["  No issues found."]
+    return "\n".join(lines)
 
 
 def _render_sensitivity(report: dict) -> str:
-    if report.get("status") != "ok":
-        return "\nNo feasible award, so there is nothing to negotiate over."
-
-    out = [_heading(f"Where to negotiate — baseline cost {_money(report['tco'])}")]
-
-    levers = report.get("negotiation_levers", [])
-    worth = [l for l in levers if l.get("savings", 0) > 0]
-    if worth:
-        rows = [
-            [
-                l["constraint"],
-                l.get("supplier") if l.get("supplier") not in (None, "null") else "",
-                l.get("part") if l.get("part") not in (None, "null") else "",
-                l.get("relaxed_limit"),
-                _money(l.get("savings", 0)),
-            ]
-            for l in worth
-        ]
-        out.append(_table(rows, ["constraint", "supplier", "part", "relax to", "saves"]))
+    out = [_heading(f"Where to negotiate: the award costs {money(report['tco'])}")]
+    rows = [
+        [rule_name(r), limit(r["constraint"], r["limit"]), limit(r["constraint"], r["relaxed_limit"]), money(r["savings"])]
+        for r in report["negotiation_levers"] if r["savings"] > 0
+    ]
+    if rows:
+        out.append(_table(rows, ["rule", "now", "move to", "saves"]))
     else:
-        out.append(
-            "  No constraint is costing you money. To save here you need\n"
-            "  better prices, not looser rules."
-        )
-
-    binding = report.get("binding_constraints", [])
-    if binding:
-        rows = [
-            [
-                b["constraint"],
-                b.get("supplier") if b.get("supplier") not in (None, "null") else "",
-                b.get("part") if b.get("part") not in (None, "null") else "",
-                b.get("used"),
-                b.get("limit"),
-            ]
-            for b in binding
-        ]
-        out.append("\nConstraints the award is pressed against:")
-        out.append(_table(rows, ["constraint", "supplier", "part", "used", "limit"]))
+        out.append("  No rule is costing you money. Savings have to come from better prices:\n  see p2clpfd targets.")
+    idle = [rule_name(r) for r in report["negotiation_levers"] if r["savings"] == 0]
+    if idle:
+        out.append(f"\nNot worth a call, since moving them saves nothing: {listed(idle, 8)}.")
+    if report["not_priced"]:
+        out.append(f"\n{report['not_priced']} more rules were not priced in the time allowed. Raise --time-limit to include them.")
     return "\n".join(out)
 
 
-def _render_multiperiod(plan: dict) -> str:
-    out = [_heading(f"Multi-period plan — total cost {_money(plan['tco'])}")]
-    rows = []
-    for row in plan.get("plan", []):
-        awarded = " ".join(
-            f"{s['supplier']}={s['qty']}" for s in row.get("suppliers", [])
-        )
-        rows.append(
-            [row["period"], row["part"], awarded or "-", row.get("end_inventory", 0)]
-        )
-    out.append(_table(rows, ["period", "part", "award", "carried"]))
+def _render_targets(report: dict) -> str:
+    out = [_heading("What each losing quote would have to become")]
+    rows = [
+        [t["supplier"], t["part"], price(t["quoted_price"]),
+         price(t["winning_quote"]) if t["winning_quote"] > 0 else "no price wins", percent(t["gap_pct"])]
+        for t in report["targets"]
+    ]
+    out.append(_table(rows, ["supplier", "part", "quoted", "wins below", "gap"]))
+    if report["not_priced"]:
+        out.append(f"\n{report['not_priced']} more quotes were not priced in the time allowed.")
+    return "\n".join(out)
+
+
+def _render_why(answer: dict, supplier: str, part: str) -> str:
+    status = answer["status"]
+    if status == "no_quote":
+        return f"\n{supplier} did not quote on {part}."
+    if status == "disqualified":
+        return f"\n{supplier} is ruled out on {part} before price: {'; '.join(answer['reasons'])}."
+    if status == "own_rules":
+        return (f"\n{supplier} can never be used on {part}: their smallest order is {units(answer['min_qty'])}, "
+                f"but the most they may win is {units(answer['max_qty'])}.")
+    if status == "infeasible":
+        return "\nNo award is possible at all. Run p2clpfd diagnose."
+    if status == "unknown":
+        raise SolveTimeout("no award was found in the time allowed")
+    won, demand = answer["awarded"], answer["demand"]
+    lines = [f"\n{supplier} wins {units(won)} of {units(demand)} {part}." if won
+             else f"\n{supplier} wins none of {part}."]
+    if "winning_quote" in answer:
+        if answer["winning_quote"] > 0:
+            lines.append(f"They quoted {price(answer['quoted_price'])}. Below {price(answer['winning_quote'])} "
+                         f"they would start to win.")
+        else:
+            lines.append(f"They quoted {price(answer['quoted_price'])}, and no price above zero would win.")
+    asked = answer.get("asked")
+    if answer.get("impossible"):
+        lines.append(f"Giving them {units(asked)} would break another rule.")
+    elif "extra_cost" in answer:
+        extra = answer["extra_cost"]
+        lines.append(f"Giving them at least {units(asked)} would cost "
+                     + (f"{money(extra)} more, {money(answer['forced_tco'])} in total." if extra else "nothing extra."))
+    elif asked and asked > answer["max_qty"]:
+        lines.append(f"They can take at most {units(answer['max_qty'])}, so {units(asked)} is not possible.")
+    return "\n".join(lines)
+
+
+def _render_diagnosis(report: dict) -> str:
+    if report["status"] == "feasible":
+        return "\nAn award is possible. Nothing needs fixing."
+    if report["status"] == "portfolio_blocked":
+        groups = [("Every part can be sourced alone, but the limits across parts cannot all hold.", report["fixes"])]
+    else:
+        groups = [(f"{p['part']} cannot be sourced: it needs {units(p['demand'])}.", p["fixes"]) for p in report["parts"]]
+    out = [_heading("No award is possible")]
+    for title, fixes in groups:
+        out.append(f"\n{title}")
+        if fixes:
+            out.append("Any one of these is enough:" if len(fixes) > 1 else "This is enough:")
+            out += [f"  - {fix(f)}" for f in fixes]
+        else:
+            out.append("No single change is enough: more than one rule has to give.")
+    hidden = report.get("blocked_parts", 0) - len(report.get("parts", []))
+    if hidden > 0:
+        out.append(f"\n{hidden} more parts are blocked too.")
     return "\n".join(out)
 
 
 def _render_scenarios(report: dict) -> str:
-    out = [_heading("Scenario comparison")]
-    deltas = {d["name"]: d for d in report.get("deltas", [])}
-    rows = []
-    for r in report.get("results", []):
-        delta = deltas.get(r["name"])
-        rows.append(
-            [
-                r["name"],
-                r.get("status", ""),
-                _money(r["tco"]) if r.get("tco") not in (None, "-") else "-",
-                f"{delta['delta']:+,}" if delta else "",
-                f"{delta['pct']:+}%" if delta else "",
-            ]
-        )
-    out.append(_table(rows, ["scenario", "status", "cost", "delta", "pct"]))
+    deltas = {d["name"]: d for d in report["deltas"]}
+    rows, notes = [], []
+    for r in report["results"]:
+        d = deltas.get(r["name"])
+        rows.append([
+            r["name"], money(r["tco"]) if r["tco"] is not None else r["status"],
+            _signed(d["delta"]) if d else "", f"{d['pct']:+g}%" if d else "",
+        ])
+        if "note" in r:
+            notes.append(f"\n{r['name']}: {r['note']}")
+    return "\n".join([_heading("What if"), _table(rows, ["scenario", "cost", "change", ""]), *notes])
+
+
+def _render_plan(plan: dict) -> str:
+    rows = [
+        [row["period"], row["part"], units(row["demand"]),
+         ", ".join(f"{s['supplier']} {units(s['qty'])}" for s in row["suppliers"]) or "-", units(row["end_inventory"])]
+        for row in plan["plan"]
+    ]
+    out = [_heading(f"Plan: total cost {money(plan['tco'])}"),
+           _table(rows, ["period", "part", "need", "buy", "carried"]), f"\n{proof(plan)}"]
+    if plan["rules_not_applied"]:
+        names = [n.replace("_", " ") for n in plan["rules_not_applied"]]
+        out.append(f"Planning over time does not apply these rules in your file: {listed(names, 9)}.")
     return "\n".join(out)
 
 
-# ── commands ──────────────────────────────────────────────────────────────
+def _render_trace(trace: dict) -> str:
+    from .report import summarize_trace
 
-
-def cmd_solve(args) -> int:
-    solver = _load(args)
-    result = solver.solve(max_cost=args.max_cost)
-    if result is None:
-        if args.json:
-            _emit_json({"status": "infeasible", "tco": None, "allocations": []})
-        else:
-            sys.stdout.write(
-                "\nNo award satisfies every rule.\n"
-                "Run `p2clpfd validate` to see which rule is impossible, or\n"
-                "`p2clpfd advise` for a plain-language diagnosis.\n"
-            )
-        return EXIT_NO_ANSWER
-    if args.json:
-        _emit_json(result)
-    else:
-        sys.stdout.write(_render_allocation(result) + "\n")
-    return EXIT_OK
+    out = []
+    for phase in (summarize_trace(trace) or {"phases": []})["phases"]:
+        out += [_heading(phase["label"]), phase["explanation"]]
+        rows = [[v["supplier"], v["part"], v["was"], v["now"]] for v in phase["changed"]]
+        out.append(_table(rows, ["supplier", "part", "could have been", "now"]))
+    return "\n".join(out)
 
 
 def _quote_limits(q: dict) -> str:
-    """One quote's rules as a short phrase list; '—' when it has none."""
+    """One quote's rules as a short phrase list; '-' when it has none."""
     bits = []
     if not q.get("qualified", True):
         why = "; ".join(q.get("excluded_because") or []) or "fails a qualification gate"
-        bits.append(f"EXCLUDED — {why}")
+        bits.append(f"EXCLUDED: {why}")
     for tier in q.get("price_tiers") or []:
-        upper = "+" if tier.get("to") in (None, "null") else f"–{_money(tier['to'])}"
-        bits.append(f"{_money(tier['from'])}{upper} at {_money(tier['unit_cost'])}")
-    landed = q.get("lowest_landed_unit_cost")
+        bits.append(f"{price(tier['unit_cost'])} from {units(max(1, tier['from']))}")
+    landed = q.get("landed_unit_cost")
     if landed is not None and landed != q.get("unit_cost") and not q.get("price_tiers"):
-        bits.append(f"effective {_money(landed)}")
+        bits.append(f"{price(landed)} landed")
     if "capacity" in q:
-        bits.append(f"capacity {_money(q['capacity'])}")
+        bits.append(f"capacity {money(q['capacity'])}")
     if "moq" in q:
-        bits.append(f"min order {_money(q['moq'])}")
+        bits.append(f"min order {money(q['moq'])}")
     lo, hi = q.get("share_min_pct"), q.get("share_max_pct")
     if lo is not None and hi is not None:
         bits.append(f"{lo}–{hi}% of the part")
@@ -352,22 +297,22 @@ def _quote_limits(q: dict) -> str:
     elif hi is not None:
         bits.append(f"at most {hi}% of the part")
     if "fixed_cost" in q:
-        bits.append(f"one-off {_money(q['fixed_cost'])} if awarded")
+        bits.append(f"one-off {money(q['fixed_cost'])} if awarded")
     if "lead_time_days" in q:
         bits.append(f"lead time {q['lead_time_days']}d")
-    return ", ".join(bits) or "—"
+    return ", ".join(bits) or "-"
 
 
 def _supplier_rules(s: dict) -> list:
     out = []
     if "global_capacity" in s:
-        out.append(f"can make {_money(s['global_capacity'])} in total across parts")
+        out.append(f"can make {money(s['global_capacity'])} in total across parts")
     if "max_share_of_total_pct" in s:
         out.append(f"at most {s['max_share_of_total_pct']}% of total volume")
     if "rebate" in s:
         r = s["rebate"]
-        out.append(f"{r['pct']}% back on all its spend above "
-                   f"{_money(r['threshold'])} units")
+        out.append(f"{r['pct']}% back on all its spend from "
+                   f"{money(r['threshold'])} units")
     if "otif_pct" in s:
         out.append(f"on-time delivery {s['otif_pct']}%")
     if "region" in s:
@@ -375,11 +320,11 @@ def _supplier_rules(s: dict) -> list:
         if "fx_rate_pct" in s:
             extra.append(f"FX {s['fx_rate_pct']}%")
         if "logistics_per_unit" in s:
-            extra.append(f"freight {_money(s['logistics_per_unit'])}/unit")
+            extra.append(f"freight {price(s['logistics_per_unit'])}/unit")
         out.append(f"region {s['region']}" + (f" ({', '.join(extra)})" if extra else ""))
     if s.get("noncost_adjustment"):
         adj = s["noncost_adjustment"]
-        out.append(f"{'+' if adj > 0 else ''}{adj}/unit non-cost adjustment")
+        out.append(f"{'+' if adj > 0 else ''}{price(adj)}/unit non-cost adjustment")
     if s.get("certifications"):
         out.append("certified " + ", ".join(s["certifications"]))
     if "route" in s:
@@ -388,10 +333,10 @@ def _supplier_rules(s: dict) -> list:
 
 
 def _render_rules(rules: dict, path: str) -> str:
-    title = f"Rules as the solver reads them — {os.path.basename(path)}"
+    title = f"Rules as the solver reads them: {os.path.basename(path)}"
     lines = ["", title, "=" * len(title)]
     for part in rules.get("parts", []):
-        lines += ["", f"{part['part']} — buy {_money(part['demand'])}"]
+        lines += ["", f"{part['part']}: buy {money(part['demand'])}"]
         n = part.get("min_suppliers", 0)
         count = []
         if n:
@@ -411,7 +356,7 @@ def _render_rules(rules: dict, path: str) -> str:
                          + ", ".join(part["required_certifications"]))
         rows = [
             [q["supplier"],
-             _money(q["unit_cost"]) if "unit_cost" in q else "tiered",
+             price(q["unit_cost"]) if "unit_cost" in q else "tiered",
              _quote_limits(q)]
             for q in part.get("quotes", [])
         ]
@@ -433,7 +378,7 @@ def _render_rules(rules: dict, path: str) -> str:
         portfolio.append("every supplier must hold "
                          + ", ".join(port["required_certifications"]))
     for r in port.get("route_capacity") or []:
-        portfolio.append(f"route {r['route']} carries at most {_money(r['capacity'])}")
+        portfolio.append(f"route {r['route']} carries at most {money(r['capacity'])}")
     for r in port.get("route_share_cap") or []:
         portfolio.append(f"route {r['route']} carries at most {r['max_pct']}% of volume")
     if portfolio:
@@ -443,345 +388,296 @@ def _render_rules(rules: dict, path: str) -> str:
     return "\n".join(lines)
 
 
-def cmd_rules(args) -> int:
-    solver = _load(args, announce_grid=False)
-    rules = solver.rules()
-    if args.json:
-        _emit_json(rules)
-    else:
-        sys.stdout.write(_render_rules(rules, args.csv) + "\n")
-    return EXIT_OK
+# ── commands ──────────────────────────────────────────────────────────────
 
 
-def cmd_validate(args) -> int:
-    solver = _load(args, announce_grid=False)
-    report = solver.validate()
-    if args.json:
-        _emit_json(report)
-    else:
-        sys.stdout.write(_render_validation(report) + "\n")
-    return EXIT_NO_ANSWER if report.get("status") == "error" else EXIT_OK
+_NO_AWARD = "\nNo award satisfies every rule. Run p2clpfd diagnose to see what would fix it."
 
 
-def cmd_advise(args) -> int:
+def cmd_solve(args: argparse.Namespace) -> int:
     solver = _load(args)
-    report = solver.advise(sensitivity_step=args.step)
-    if args.json:
-        _emit_json(report)
-        return EXIT_OK if report.get("tco") is not None else EXIT_NO_ANSWER
-
-    sys.stdout.write(_heading("Verdict") + "\n")
-    sys.stdout.write(report["verdict"] + "\n")
-    sys.stdout.write(_heading("What to look at") + "\n")
-    sys.stdout.write(_render_findings(report.get("findings", [])) + "\n")
-    return EXIT_OK if report.get("tco") is not None else EXIT_NO_ANSWER
-
-
-def cmd_sensitivity(args) -> int:
-    solver = _load(args)
-    report = solver.sensitivity(step=args.step)
-    if args.json:
-        _emit_json(report)
-    else:
-        sys.stdout.write(_render_sensitivity(report) + "\n")
-    return EXIT_OK if report.get("status") == "ok" else EXIT_NO_ANSWER
-
-
-def cmd_multiperiod(args) -> int:
-    solver = _load(args)
-    plan = solver.solve_multiperiod()
-    if plan is None:
-        if args.json:
-            _emit_json({"status": "infeasible", "tco": None, "plan": []})
-        else:
-            sys.stdout.write(
-                "\nNo multi-period plan is possible.\n"
-                "Check that the CSV has period demand, and that capacity across\n"
-                "the whole horizon can cover it.\n"
-            )
+    award = solver.solve(max_cost=args.max_cost)
+    if award is None:
+        over = args.max_cost is not None and solver.solve() is not None
+        _show(args, {"status": "over_budget" if over else "infeasible", "tco": None, "allocations": []},
+              f"\nNo award costs {money(args.max_cost)} or less." if over else _NO_AWARD)
         return EXIT_NO_ANSWER
-    if args.json:
-        _emit_json(plan)
-    else:
-        sys.stdout.write(_render_multiperiod(plan) + "\n")
+    _show(args, award, _render_award(award, solver.award_grid))
     return EXIT_OK
 
 
-def cmd_scenarios(args) -> int:
-    scenarios = _parse_scenarios(args)
+def cmd_advise(args: argparse.Namespace) -> int:
     solver = _load(args)
-    report = solver.compare_scenarios(scenarios)
-    if args.json:
-        _emit_json(report)
-    else:
-        sys.stdout.write(_render_scenarios(report) + "\n")
+    full = solver.assess(args.step)
+    advice, award = full["advice"], full["solution"]
+    text = _render_advice(advice)
+    if award:
+        text = _render_award({**award, "seconds": full["solve_seconds"]}, solver.award_grid) + "\n" + text
+    _show(args, {**advice, "award": award}, text)
+    if full["timed_out"]:
+        return EXIT_TIMEOUT
+    return EXIT_OK if award else EXIT_NO_ANSWER
+
+
+def cmd_why(args: argparse.Namespace) -> int:
+    answer = _load(args).why(args.supplier, args.part, share_pct=args.share, qty=args.qty)
+    _show(args, answer, _render_why(answer, args.supplier, args.part))
+    return EXIT_NO_ANSWER if answer["status"] == "infeasible" else EXIT_OK
+
+
+def cmd_targets(args: argparse.Namespace) -> int:
+    report = _load(args).targets(args.supplier, args.part, limit=args.limit)
+    return _show_priced(args, report, _render_targets)
+
+
+def cmd_sensitivity(args: argparse.Namespace) -> int:
+    return _show_priced(args, _load(args).sensitivity(args.step), _render_sensitivity)
+
+
+def _show_priced(args: argparse.Namespace, report: dict, render: Any) -> int:
+    if report["status"] == "ok":
+        _show(args, report, render(report))
+        return EXIT_OK
+    if report["status"] == "unknown":
+        raise SolveTimeout("no award was found in the time allowed")
+    _show(args, report, _NO_AWARD)
+    return EXIT_NO_ANSWER
+
+
+def cmd_diagnose(args: argparse.Namespace) -> int:
+    report = _load(args).diagnose()
+    _show(args, report, _render_diagnosis(report))
+    return EXIT_OK if report["status"] == "feasible" else EXIT_NO_ANSWER
+
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    report = _load(args).validate()
+    _show(args, report, _render_validation(report))
+    return EXIT_NO_ANSWER if report["status"] == "error" else EXIT_OK
+
+
+def cmd_rules(args: argparse.Namespace) -> int:
+    rules = _load(args).rules()
+    _show(args, rules, _render_rules(rules, args.file))
     return EXIT_OK
 
 
-def _parse_scenarios(args) -> list[dict]:
-    """
-    Scenarios come either as a JSON file (--scenarios-file) or as repeated
-    --scenario NAME:OVERRIDE_JSON pairs, so simple cases stay typeable.
-    """
+def cmd_whatif(args: argparse.Namespace) -> int:
+    report = _load(args).compare_scenarios(_scenarios(args))
+    _show(args, report, _render_scenarios(report))
+    return EXIT_OK
+
+
+def _scenarios(args: argparse.Namespace) -> list[dict]:
+    """What-ifs from a file, or typed as "changes" or "name: changes"."""
     if args.scenarios_file:
         try:
-            with open(args.scenarios_file) as fh:
-                return json.load(fh)
-        except Exception as exc:
-            sys.stderr.write(f"error: could not read {args.scenarios_file}: {exc}\n")
-            raise SystemExit(EXIT_BAD_INPUT)
+            raw = json.loads(Path(args.scenarios_file).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise DataError(f"could not read {args.scenarios_file}: {exc}") from None
+        return raw
+    typed = [*(getattr(args, "changes", None) or []), *(args.scenario or [])]
+    if not typed:
+        raise DataError('say what to change, such as "supplier=TI unit_cost=+10%"')
+    out: list[dict] = [{"name": "as it is", "changes": []}]
+    for text in typed:
+        name, colon, changes = text.partition(":")
+        # A name comes before the first colon; a bare change has "=" there.
+        if not colon or "=" in name or name.lstrip()[:1] in ("[", "{"):
+            name, changes = text, text
+        out.append({"name": name.strip(), "changes": changes.strip()})
+    return out
 
-    scenarios: list[dict] = [{"name": "baseline", "overrides": []}]
-    for spec in args.scenario or []:
-        name, _, raw = spec.partition(":")
-        if not raw:
-            sys.stderr.write(
-                f"error: --scenario expects NAME:JSON, got {spec!r}\n"
-                'example: --scenario no_cap:\'[{"remove": "max_global_share(supplier2,_)"}]\'\n'
-            )
-            raise SystemExit(EXIT_BAD_INPUT)
+
+def cmd_plan(args: argparse.Namespace) -> int:
+    plan = _load(args).solve_multiperiod()
+    if plan is None:
+        _show(args, {"status": "infeasible", "tco": None, "plan": []},
+              "\nNo plan covers demand. Compare each period's demand with the capacity up to then.")
+        return EXIT_NO_ANSWER
+    _show(args, plan, _render_plan(plan))
+    return EXIT_OK
+
+
+def cmd_trace(args: argparse.Namespace) -> int:
+    trace = _load(args).solve_trace()
+    _show(args, trace, _render_trace(trace))
+    return EXIT_OK if trace["tco"] is not None else EXIT_NO_ANSWER
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    from . import report
+
+    if args.file == "-":
+        raise DataError("report needs a file, so that it can name its source")
+    wanted = _scenarios(args) if (args.scenario or args.scenarios_file) else None
+    payload = report.build(
+        _load(args), args.file, scenarios=wanted, include_trace=not args.no_trace,
+        sensitivity_step=args.step, command=_command_line(),
+    )
+    document = json.dumps(payload, indent=2, ensure_ascii=False) if args.json else report.render_html(payload)
+    if args.output in (None, "-"):
+        _out(document)
+    else:
         try:
-            overrides = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            sys.stderr.write(f"error: scenario {name!r} has invalid JSON: {exc}\n")
-            raise SystemExit(EXIT_BAD_INPUT)
-        scenarios.append({"name": name, "overrides": overrides})
-
-    if len(scenarios) == 1:
-        sys.stderr.write(
-            "error: give at least one scenario with --scenario or --scenarios-file\n"
-        )
-        raise SystemExit(EXIT_BAD_INPUT)
-    return scenarios
+            Path(args.output).write_text(document, encoding="utf-8")
+        except OSError as exc:
+            raise DataError(f"could not write {args.output}: {exc}") from None
+        _out(f"wrote {args.output}")
+    return EXIT_OK if payload["tco"] is not None else EXIT_NO_ANSWER
 
 
 def _command_line() -> str:
-    """The command that produced this run, for a report to quote verbatim."""
-    argv = [os.path.basename(sys.argv[0] or "p2clpfd")] + sys.argv[1:]
-    return " ".join(shlex.quote(arg) for arg in argv)
+    return " ".join(["p2clpfd", *(shlex.quote(arg) for arg in sys.argv[1:])])
 
 
-def cmd_report(args) -> int:
-    """
-    Render the whole decision as one file someone else can open.
-
-    Every other command talks to whoever is at the terminal. This one
-    produces the artifact that outlives the conversation — the thing you
-    forward when the award is questioned six months later — so it carries
-    the award, the reasoning and the provenance in a single document with
-    no external dependencies.
-    """
-    from . import report as _report
-
-    scenarios = (
-        _parse_scenarios(args) if (args.scenario or args.scenarios_file) else None
-    )
-    solver = _load(args)
-    payload = _report.build(
-        solver,
-        args.csv,
-        scenarios=scenarios,
-        include_trace=not args.no_trace,
-        sensitivity_step=args.step,
-        command=_command_line(),
-    )
-
-    document = (
-        json.dumps(payload, indent=2, default=str)
-        if args.json
-        else _report.render_html(payload)
-    )
-
-    if args.output in (None, "-"):
-        sys.stdout.write(document)
-        if not document.endswith("\n"):
-            sys.stdout.write("\n")
-    else:
-        try:
-            with open(args.output, "w", encoding="utf-8") as fh:
-                fh.write(document)
-        except OSError as exc:
-            sys.stderr.write(f"error: could not write {args.output}: {exc}\n")
-            raise SystemExit(EXIT_BAD_INPUT)
-        sys.stdout.write(f"wrote {args.output}\n")
-
-    # An infeasible model still earns a document — it records which rules
-    # conflict — but the exit code has to say there is no award to quote.
-    return EXIT_OK if payload.get("tco") is not None else EXIT_NO_ANSWER
+def cmd_sample(args: argparse.Namespace) -> int:
+    target = Path(args.output)
+    if target.exists():
+        raise DataError(f"{target} already exists")
+    target.write_text((Path(__file__).parent / "sample.csv").read_text(encoding="utf-8"), encoding="utf-8")
+    _out(f"wrote {target}\nNow try: p2clpfd {target}")
+    return EXIT_OK
 
 
-def cmd_trace(args) -> int:
-    solver = _load(args)
-    result = solver.solve_trace(max_cost=args.max_cost)
-    if result.get("tco") is None and (solver.award_grid or {}).get("requested"):
-        # solve() drops the default grid if the grid alone is the problem;
-        # trace again so the reasoning shown matches the award reported.
-        if solver.solve(max_cost=args.max_cost) is not None:
-            result = solver.solve_trace(max_cost=args.max_cost)
-    sys.stdout.write(result.get("trace", ""))
-    if not result.get("trace", "").endswith("\n"):
-        sys.stdout.write("\n")
-    return EXIT_OK if result.get("tco") is not None else EXIT_NO_ANSWER
+def cmd_doctor(args: argparse.Namespace) -> int:
+    from .engine import find_swipl, swipl_version
+
+    swipl = find_swipl()
+    version = ".".join(map(str, swipl_version(swipl))) or "unknown"
+    with Solver([{"part": "p", "supplier": "s", "demand": 2, "unit_cost": "1.5"}]) as solver:
+        award = solver.solve()
+    works = award is not None and award["tco"] == 3
+    _show(args, {"p2clpfd": __version__, "python": sys.version.split()[0], "swipl": swipl,
+                 "swipl_version": version, "engine_works": works},
+          f"p2clpfd     {__version__}\npython      {sys.version.split()[0]}\nSWI-Prolog  {version} ({swipl})\n"
+          f"engine      {'working' if works else 'NOT WORKING'}")
+    return EXIT_OK if works else EXIT_BAD_INPUT
 
 
-def cmd_mcp(_args) -> int:
+def cmd_mcp(_args: argparse.Namespace) -> int:
     from .mcp import serve
 
     serve()
     return EXIT_OK
 
 
-# ── argument parsing ──────────────────────────────────────────────────────
+# ── arguments ─────────────────────────────────────────────────────────────
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="p2clpfd",
-        description="Procurement allocation optimizer — provably optimal, not a guess.",
+        description="Find the cheapest award that follows your sourcing rules, and prove it.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
-            "examples:\n"
-            "  p2clpfd advise quotes.csv\n"
-            "  p2clpfd solve quotes.csv --max-cost 15000\n"
-            "  p2clpfd sensitivity quotes.csv --step 10\n"
-            "  p2clpfd scenarios quotes.csv \\\n"
-            "      --scenario price_up:'[{\"cost_delta\": [\"TI\", \"ABC\", 10]}]' \\\n"
-            "      --scenario split:'[{\"set\": \"share(ABC,TI,70,70)\"}]'\n"
-            "  p2clpfd report quotes.csv -o award.html\n"
-            "  p2clpfd solve quotes.csv --json | jq .tco\n"
+            "start here:\n"
+            "  p2clpfd sample                 write an example file\n"
+            "  p2clpfd quotes.csv             the award and what to do about it\n"
+            "  p2clpfd doctor                 check the installation\n"
         ),
     )
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser.add_argument("--version", action="version", version=f"p2clpfd {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True, metavar="command")
 
-    def add_common(p, with_csv: bool = True) -> None:
-        if with_csv:
-            p.add_argument("csv", help="CSV file of procurement data")
-        p.add_argument(
-            "--json",
-            action="store_true",
-            help="emit machine-readable JSON instead of tables",
-        )
-        if with_csv:
-            p.add_argument(
-                "--increment",
-                type=int,
-                default=5,
-                metavar="PCT",
-                help=(
-                    "restrict awards to whole PCT%% steps of demand "
-                    "(default: 5; use 0 for an exact solve, which on an "
-                    "unbounded model may not finish)"
-                ),
-            )
+    def command(name: str, func: Any, text: str, *aliases: str, solves: bool = True) -> argparse.ArgumentParser:
+        p = sub.add_parser(name, help=text, description=text, aliases=aliases)
+        p.add_argument("file", help=".csv, .tsv, .xlsx or .json with one row per quote, or - for stdin")
+        p.add_argument("--sheet", help="worksheet to read from an Excel file (default: the first)")
+        p.add_argument("--json", action="store_true", help="print JSON")
+        if solves:
+            p.add_argument("--increment", type=float, metavar="PCT",
+                           help="award in steps of PCT%% of demand, such as 5 (default: any quantity)")
+            p.add_argument("--time-limit", type=float, default=DEFAULT_TIME_LIMIT, metavar="SEC",
+                           help="seconds before answering with the best so far (default: %(default)g)")
+        p.set_defaults(func=func)
+        return p
 
-    p = sub.add_parser("solve", help="find the cheapest legal award")
-    add_common(p)
-    p.add_argument("--max-cost", type=int, help="reject awards above this cost")
-    p.set_defaults(func=cmd_solve)
+    def with_step(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--step", type=int, metavar="UNITS",
+                       help="loosen quantities by UNITS and percentages by 1 point when pricing a rule "
+                            "(default: a tenth, and 5 points)")
 
-    p = sub.add_parser("advise", help="award plus what to do about it")
-    add_common(p)
-    p.add_argument(
-        "--step",
-        type=int,
-        default=1,
-        help="relaxation size for quantity constraints when pricing levers",
-    )
-    p.set_defaults(func=cmd_advise)
+    def with_scenarios(p: argparse.ArgumentParser) -> None:
+        p.add_argument("-s", "--scenario", action="append", metavar="[NAME:]CHANGES", help="a what-if (repeatable)")
+        p.add_argument("--scenarios-file", metavar="FILE", help="JSON list of {name, changes}")
 
-    p = sub.add_parser("rules", help="read the rules back before deciding on them")
-    add_common(p)
-    p.set_defaults(func=cmd_rules)
+    with_step(command("advise", cmd_advise, "the award, and what to do about it"))
+    command("solve", cmd_solve, "the cheapest award that follows the rules").add_argument(
+        "--max-cost", type=float, metavar="MONEY", help="refuse any award above this")
 
-    p = sub.add_parser("validate", help="check the data before deciding on it")
-    add_common(p)
-    p.set_defaults(func=cmd_validate)
+    p = command("why", cmd_why, "why a supplier won or lost a part, and what more would cost")
+    p.add_argument("supplier")
+    p.add_argument("part")
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--share", type=float, metavar="PCT", help="price giving them at least this %% of the part")
+    group.add_argument("--qty", type=int, metavar="UNITS", help="price giving them at least this many")
 
-    p = sub.add_parser("sensitivity", help="binding constraints and shadow prices")
-    add_common(p)
-    p.add_argument("--step", type=int, default=1, help="relaxation size")
-    p.set_defaults(func=cmd_sensitivity)
+    p = command("targets", cmd_targets, "the price at which each losing quote would start to win")
+    p.add_argument("--supplier", help="only this supplier")
+    p.add_argument("--part", help="only this part")
+    p.add_argument("--limit", type=int, default=25, help="most rows to show (default: %(default)s)")
 
-    p = sub.add_parser("scenarios", help="compare what-if scenarios")
-    add_common(p)
-    p.add_argument(
-        "--scenario",
-        action="append",
-        metavar="NAME:JSON",
-        help="a named scenario and its override list (repeatable)",
-    )
-    p.add_argument(
-        "--scenarios-file", help="JSON file of [{name, overrides}, ...] instead"
-    )
-    p.set_defaults(func=cmd_scenarios)
+    with_step(command("sensitivity", cmd_sensitivity, "what each rule is costing", "levers"))
 
-    p = sub.add_parser("multiperiod", help="allocate across periods with carryover")
-    add_common(p)
-    p.set_defaults(func=cmd_multiperiod)
+    p = command("whatif", cmd_whatif, "compare what-ifs with the event as it is", "scenarios")
+    p.add_argument("changes", nargs="*", metavar="CHANGES", help='such as "supplier=TI unit_cost=+10%%"')
+    with_scenarios(p)
 
-    p = sub.add_parser("trace", help="NDJSON trace of the solver's search")
-    add_common(p)
-    p.add_argument("--max-cost", type=int, help="reject awards above this cost")
-    p.set_defaults(func=cmd_trace)
+    command("diagnose", cmd_diagnose, "when no award is possible, the smallest changes that allow one")
+    command("validate", cmd_validate, "check the data before deciding on it", solves=False)
+    command("rules", cmd_rules, "read the rules back as the solver understands them")
+    command("plan", cmd_plan, "buy across periods, carrying stock where it pays", "multiperiod")
+    command("trace", cmd_trace, "how each rule narrowed what a supplier could win")
 
-    p = sub.add_parser(
-        "report", help="the whole decision as one self-contained HTML document"
-    )
-    add_common(p)
-    p.add_argument(
-        "-o", "--output", metavar="FILE", help="write here instead of stdout"
-    )
-    p.add_argument(
-        "--no-trace",
-        action="store_true",
-        help="leave out the solver's reasoning, and the second solve it costs",
-    )
-    p.add_argument(
-        "--step", type=int, default=1, help="relaxation size when pricing constraints"
-    )
-    p.add_argument(
-        "--scenario",
-        action="append",
-        metavar="NAME:JSON",
-        help="also compare this what-if in the report (repeatable)",
-    )
-    p.add_argument(
-        "--scenarios-file", help="JSON file of [{name, overrides}, ...] instead"
-    )
-    p.set_defaults(func=cmd_report)
+    p = command("report", cmd_report, "the whole decision as one HTML document")
+    p.add_argument("-o", "--output", metavar="FILE", help="write here instead of stdout")
+    p.add_argument("--no-trace", action="store_true", help="leave out how the rules narrowed the options")
+    with_step(p)
+    with_scenarios(p)
 
-    p = sub.add_parser("mcp", help="serve over MCP on stdio for agents")
-    p.set_defaults(func=cmd_mcp, json=False)
-
+    p = sub.add_parser("sample", help="write an example file to start from")
+    p.add_argument("output", nargs="?", default="quotes.csv")
+    p.set_defaults(func=cmd_sample)
+    p = sub.add_parser("doctor", help="check that everything is installed and works")
+    p.add_argument("--json", action="store_true", help="print JSON")
+    p.set_defaults(func=cmd_doctor)
+    sub.add_parser("mcp", help="serve agents over MCP on stdio").set_defaults(func=cmd_mcp)
+    parser.commands = set(sub.choices)  # type: ignore[attr-defined]
     return parser
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
+    if argv and argv[0] not in parser.commands and (os.path.isfile(argv[0]) or argv[0] == "-"):
+        argv.insert(0, "advise")
     args = parser.parse_args(argv)
     try:
-        code = args.func(args)
+        return args.func(args)
     except KeyboardInterrupt:
         sys.stderr.write("\ninterrupted\n")
-        return EXIT_BAD_INPUT
-    except ValueError as exc:
-        # Input the solver refused, with a message written for the user.
+        return 130
+    except BrokenPipeError:
+        # Whoever was reading, such as head, has seen enough.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return EXIT_OK
+    except SolveTimeout as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return EXIT_TIMEOUT
+    except (DataError, FileNotFoundError, SwiPrologNotFound) as exc:
         sys.stderr.write(f"error: {exc}\n")
         return EXIT_BAD_INPUT
-    except Exception as exc:
-        # A Prolog error reaching here is a bug, not bad input — but the
-        # person at the terminal still deserves a sentence, not a stack.
-        if type(exc).__module__.startswith("janus"):
-            sys.stderr.write(
-                "error: the solver failed on this input and could not say why.\n"
-                f"       ({exc})\n"
-                "       This is a bug in P2CLPFD, not in your data — please "
-                "report it with the CSV and the command you ran.\n"
-            )
-            return EXIT_BAD_INPUT
-        raise
-    sys.stderr.write(_dropped_grid_note(_ACTIVE_SOLVER))
-    return code
+    except EngineError as exc:
+        sys.stderr.write(
+            f"error: {exc}\n"
+            "This is a bug in P2CLPFD, not in your data. Please report it with the command you ran:\n"
+            "https://github.com/ahmed-khalil-hafsi/P2CLPFD/issues\n"
+        )
+        return EXIT_BAD_INPUT
 
 
 if __name__ == "__main__":

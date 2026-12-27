@@ -4,15 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "p2clpfd"
-version = "0.1.0rc1"
-description = "Procurement allocation optimizer — minimize TCO across suppliers with constraint-based optimization"
+version = "1.0.0"
+description = "Finds the cheapest way to split purchases across suppliers under your sourcing rules, and proves it. For people and agents."
 readme = "README.md"
 license = {text = "GPL-3.0"}
 requires-python = ">=3.9"
 authors = [{name = "Ahmed Khalil Hafsi"}]
-keywords = ["procurement", "sourcing", "allocation", "optimization", "clpfd", "constraint-logic-programming", "supply-chain", "tco"]
+keywords = ["procurement", "sourcing", "allocation", "optimization", "prolog", "mcp", "agents", "supply-chain", "tco"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Financial and Insurance Industry",
     "Intended Audience :: Manufacturing",
     "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
@@ -21,9 +21,7 @@ classifiers = [
     "Topic :: Office/Business",
     "Topic :: Scientific/Engineering",
 ]
-dependencies = [
-    "janus-swi>=1.5.0",
-]
+dependencies = []
 
 [project.scripts]
 p2clpfd = "p2clpfd.cli:main"
@@ -37,4 +35,4 @@ Repository = "https://github.com/ahmed-khalil-hafsi/P2CLPFD"
 packages = ["p2clpfd"]
 
 [tool.setuptools.package-data]
-p2clpfd = ["pl/*.pl"]
+p2clpfd = ["pl/*.pl", "sample.csv"]

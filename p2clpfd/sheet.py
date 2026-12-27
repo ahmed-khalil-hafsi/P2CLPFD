@@ -1,0 +1,250 @@
+"""
+Read a table out of whatever a buyer has: CSV, TSV, semicolon CSV, Excel
+(.xlsx) or JSON. Everything comes back as text cells with their line number;
+what the cells mean is :mod:`p2clpfd.model`'s business.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import re
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterable, Optional
+from xml.etree import ElementTree
+
+from .errors import DataError
+
+
+@dataclass
+class Table:
+    """Rows as {heading: text}, each with the line a person would look at."""
+
+    headings: list[str]
+    rows: list[tuple[int, dict[str, str]]]
+    #: True when the file writes 1,5 for one and a half.
+    decimal_comma: bool = False
+    source: str = "data"
+    row_word: str = field(default="line")
+
+
+def read(path: str, sheet: Optional[str] = None) -> Table:
+    """
+    Read a file by its extension.
+
+    Raises:
+        FileNotFoundError: no such file.
+        DataError: it is not a table this can read.
+    """
+    file = Path(path)
+    if not file.is_file():
+        raise FileNotFoundError(f"no such file: {path}")
+    kind = file.suffix.lower()
+    if kind in (".xlsx", ".xlsm"):
+        return _read_xlsx(file, sheet)
+    if kind in (".xls", ".xlsb", ".ods", ".numbers"):
+        raise DataError(f"{kind} files are not supported. Save it as .xlsx or .csv.")
+    raw = file.read_bytes()
+    try:
+        text = raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("cp1252", errors="replace")  # what older Excel writes
+    if kind == ".json":
+        return from_json(text, file.name)
+    return from_text(text, file.name)
+
+
+def from_text(text: str, source: str = "data") -> Table:
+    """Parse delimited text. The delimiter is whichever the heading uses."""
+    text = text.lstrip("\ufeff")
+    first = next((line for line in text.splitlines() if line.strip()), "")
+    if not first:
+        raise DataError(f"{source} is empty")
+    delimiter = max(",;\t|", key=first.count)
+    reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter)
+    lines: list[tuple[int, list[str]]] = []
+    try:
+        for cells in reader:
+            lines.append((reader.line_num, cells))
+    except csv.Error as exc:
+        raise DataError(f"{source}, line {reader.line_num}: {exc}") from None
+    table = _tabulate(lines, source, "line", strict=True)
+    table.decimal_comma = delimiter == ";"
+    return table
+
+
+def from_json(text: str, source: str = "data") -> Table:
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise DataError(f"{source} is not valid JSON: {exc}") from None
+    if isinstance(data, dict) and isinstance(data.get("rows"), list):
+        data = data["rows"]
+    return from_rows(data, source)
+
+
+def from_rows(rows: Any, source: str = "data") -> Table:
+    """A list of {column: value} objects, the shape an agent writes."""
+    if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+        raise DataError(f"{source} must be a list of row objects, one per quote")
+    if not rows:
+        raise DataError(f"{source} has no rows")
+    headings: dict[str, None] = {}
+    for row in rows:
+        headings.update(dict.fromkeys(str(k) for k in row))
+    cells = [
+        (n, {str(k): _cell_text(v) for k, v in row.items()})
+        for n, row in enumerate(rows, start=1)
+    ]
+    return Table(list(headings), cells, source=source, row_word="row")
+
+
+def _cell_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, float):
+        return format(value, ".15g") if abs(value) < 1e15 else repr(value)
+    if isinstance(value, (list, tuple)):
+        return ";".join(_cell_text(v) for v in value)
+    return str(value)
+
+
+def _tabulate(lines: Iterable[tuple[int, list[str]]], source: str, word: str,
+              strict: bool) -> Table:
+    lines = [(n, cells) for n, cells in lines if any(c.strip() for c in cells)]
+    if not lines:
+        raise DataError(f"{source} is empty")
+    headings = [h.strip() for h in lines[0][1]]
+    while headings and not headings[-1]:
+        headings.pop()
+    rows = []
+    for number, cells in lines[1:]:
+        extra = [c for c in cells[len(headings):] if c.strip()]
+        if extra or (strict and len(cells) < len(headings)):
+            raise DataError(
+                f"{source}, {word} {number} has {len(cells)} values but the header has "
+                f"{len(headings)} columns. Every row needs one value per column: leave a "
+                f"cell empty with a bare delimiter, and quote a value that contains one."
+            )
+        rows.append((number, {h: c.strip() for h, c in zip(headings, cells) if h}))
+    if not rows:
+        raise DataError(f"{source} has a header but no rows")
+    named = [h for h in headings if h]
+    return Table(named, rows, source=source, row_word=word)
+
+
+# ── Excel ─────────────────────────────────────────────────────────────────
+#
+# An .xlsx file is a zip of XML, and a flat quote sheet uses a small corner of
+# it. Reading that corner here keeps the package free of dependencies.
+
+_NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+_REL = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+
+
+def _read_xlsx(file: Path, sheet: Optional[str]) -> Table:
+    try:
+        with zipfile.ZipFile(file) as book:
+            names = set(book.namelist())
+            target, title = _pick_sheet(book, sheet)
+            shared = _shared_strings(book) if "xl/sharedStrings.xml" in names else []
+            percent = _percent_styles(book) if "xl/styles.xml" in names else set()
+            root = ElementTree.fromstring(book.read(target))
+    except (zipfile.BadZipFile, KeyError, ElementTree.ParseError) as exc:
+        raise DataError(f"{file.name} is not a readable Excel file ({exc})") from None
+
+    lines = []
+    for row in root.iterfind(".//m:sheetData/m:row", _NS):
+        cells: list[str] = []
+        for cell in row.iterfind("m:c", _NS):
+            column = _column_index(cell.get("r", ""), len(cells))
+            cells += [""] * (column - len(cells))
+            cells.append(_xlsx_value(cell, shared, percent, file.name))
+        lines.append((int(row.get("r", len(lines) + 1)), cells))
+    return _tabulate(lines, f"{file.name} [{title}]", "row", strict=False)
+
+
+def _pick_sheet(book: zipfile.ZipFile, wanted: Optional[str]) -> tuple[str, str]:
+    root = ElementTree.fromstring(book.read("xl/workbook.xml"))
+    sheets = [
+        (s.get("name", ""), s.get(_REL), s.get("state", "visible"))
+        for s in root.iterfind(".//m:sheets/m:sheet", _NS)
+    ]
+    visible = [s for s in sheets if s[2] == "visible"] or sheets
+    if wanted is not None:
+        visible = [s for s in sheets if s[0].lower() == wanted.lower()]
+        if not visible:
+            raise DataError(
+                f"no sheet called {wanted!r}. This file has: " + ", ".join(s[0] for s in sheets)
+            )
+    title, rel_id, _ = visible[0]
+    rels = ElementTree.fromstring(book.read("xl/_rels/workbook.xml.rels"))
+    for rel in rels:
+        if rel.get("Id") == rel_id:
+            target = rel.get("Target", "")
+            return (target.lstrip("/") if target.startswith("/") else f"xl/{target}"), title
+    raise KeyError(title)
+
+
+def _shared_strings(book: zipfile.ZipFile) -> list[str]:
+    root = ElementTree.fromstring(book.read("xl/sharedStrings.xml"))
+    return [
+        "".join(t.text or "" for t in _text_runs(item))
+        for item in root.iterfind("m:si", _NS)
+    ]
+
+
+def _text_runs(item: ElementTree.Element) -> Iterable[ElementTree.Element]:
+    # Direct text and rich-text runs, but not phonetic guides (m:rPh).
+    yield from item.iterfind("m:t", _NS)
+    yield from item.iterfind("m:r/m:t", _NS)
+
+
+def _percent_styles(book: zipfile.ZipFile) -> set[int]:
+    """Cell styles that show 0.3 as 30%. The file stores the 0.3."""
+    root = ElementTree.fromstring(book.read("xl/styles.xml"))
+    codes = {9, 10} | {
+        int(f.get("numFmtId", -1))
+        for f in root.iterfind(".//m:numFmts/m:numFmt", _NS)
+        if "%" in f.get("formatCode", "")
+    }
+    return {
+        i for i, xf in enumerate(root.iterfind("m:cellXfs/m:xf", _NS))
+        if int(xf.get("numFmtId", 0)) in codes
+    }
+
+
+def _column_index(ref: str, default: int) -> int:
+    letters = re.match(r"[A-Z]+", ref)
+    if not letters:
+        return default
+    index = 0
+    for letter in letters.group():
+        index = index * 26 + ord(letter) - 64
+    return index - 1
+
+
+def _xlsx_value(cell: ElementTree.Element, shared: list[str], percent: set[int],
+                name: str) -> str:
+    kind = cell.get("t", "n")
+    if kind == "inlineStr":
+        inline = cell.find("m:is", _NS)
+        return "" if inline is None else "".join(t.text or "" for t in _text_runs(inline)).strip()
+    text = cell.findtext("m:v", "", _NS)
+    if kind == "s":
+        return shared[int(text)].strip() if text else ""
+    if kind == "e":
+        raise DataError(f"{name}: cell {cell.get('r')} contains the error {text}")
+    if kind == "b":
+        return "yes" if text == "1" else "no"
+    if kind != "n" or not text:
+        return text.strip()
+    number = float(text)
+    if int(cell.get("s", 0)) in percent:
+        return format(number * 100, ".12g") + "%"
+    return format(number, ".15g") if abs(number) < 1e15 else text

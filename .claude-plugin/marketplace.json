@@ -1,0 +1,14 @@
+{
+  "name": "p2clpfd",
+  "description": "The P2CLPFD sourcing tools.",
+  "owner": {
+    "name": "Ahmed Khalil Hafsi"
+  },
+  "plugins": [
+    {
+      "name": "p2clpfd",
+      "source": "./",
+      "description": "Split purchases across suppliers at the lowest provable cost, under your sourcing rules."
+    }
+  ]
+}

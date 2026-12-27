@@ -1,0 +1,112 @@
+"""How numbers and rules are written, in one place so every output agrees."""
+
+from __future__ import annotations
+
+from typing import Any, Optional
+
+#: Rules whose limit is a percentage rather than a quantity.
+SHARE_RULES = frozenset({"share_min", "share_max", "max_global_share", "max_route_share"})
+
+
+def money(value: Any) -> str:
+    """A total: 19,534 or 50,125.20. Cents only where they exist."""
+    if not isinstance(value, (int, float)):
+        return str(value)
+    if abs(value - round(value)) < 0.005:
+        return f"{round(value):,}"
+    return f"{value:,.2f}"
+
+
+def price(value: Any) -> str:
+    """A unit price: as many decimals as it has, up to four."""
+    if not isinstance(value, (int, float)):
+        return str(value)
+    text = f"{value:,.4f}".rstrip("0").rstrip(".")
+    whole, dot, decimals = text.partition(".")
+    return f"{whole}.{decimals.ljust(2, '0')}" if dot else whole
+
+
+def units(value: Any) -> str:
+    return f"{value:,}" if isinstance(value, int) else str(value)
+
+
+def span(low: int, least: int, high: int) -> str:
+    """What a supplier can still win: "0 or 75 to 150", or one number."""
+    if low == high:
+        return units(low)
+    if low == 0 and least > 1:
+        return f"0 or {units(least)}" + (f" to {units(high)}" if high > least else "")
+    return f"{units(low)} to {units(high)}"
+
+
+def percent(value: Any) -> str:
+    """12% or 0.5%, and never 0% for something that is not zero."""
+    if not isinstance(value, (int, float)):
+        return f"{value}%"
+    if value and abs(value) < 0.01:
+        return f"{value:.1g}%" if abs(value) >= 1e-4 else "under 0.0001%"
+    return f"{round(value, 2):g}%"
+
+
+def limit(rule: str, value: Any) -> str:
+    """A rule's limit in its own unit."""
+    return percent(value) if rule in SHARE_RULES else units(value)
+
+
+def share(part: float, whole: float) -> float:
+    return 0.0 if not whole else round(part * 100 / whole, 1)
+
+
+def rule_name(row: dict) -> str:
+    """A rule as a buyer would say it: "supplier2's capacity on part1"."""
+    who, part, route = row.get("supplier"), row.get("part"), row.get("route")
+    names = {
+        "capacity": f"{who}'s capacity on {part}",
+        "global_capacity": f"{who}'s total capacity",
+        "max_global_share": f"the share cap on {who}",
+        "share_max": f"{who}'s maximum share of {part}",
+        "share_min": f"{who}'s minimum share of {part}",
+        "moq": f"{who}'s minimum order on {part}",
+        "min_suppliers": f"the minimum number of suppliers on {part}",
+        "max_suppliers": f"the maximum number of suppliers on {part}",
+        "route_capacity": f"the ceiling on route {route}",
+        "max_route_share": f"the share cap on route {route}",
+        "share_increment": f"the award steps on {part}",
+        "max_lead_time": f"the lead time limit on {part}",
+        "required_cert": f"the certificates required on {part}",
+        "min_otif": "the on-time delivery minimum",
+    }
+    kind = str(row.get("constraint", ""))
+    return names.get(kind, kind.replace("_", " "))
+
+
+def fix(row: dict) -> str:
+    """One way out of an impossible event, as an instruction."""
+    name, enough = rule_name(row), row.get("enough")
+    now = row.get("limit")
+    if enough is None:
+        return f"drop {name}"
+    kind = row["constraint"]
+    verb = "raise" if now is None or enough > now else "lower"
+    was = "" if now is None else f" (now {limit(kind, now)})"
+    return f"{verb} {name} to {limit(kind, enough)}{was}"
+
+
+def listed(items: list, most: int = 3, joiner: str = "and") -> str:
+    """"a, b and c", or "a, b, c and 7 more"."""
+    items = [str(i) for i in items]
+    if len(items) > most:
+        return ", ".join(items[:most]) + f" and {len(items) - most} more"
+    if len(items) < 2:
+        return "".join(items)
+    return ", ".join(items[:-1]) + f" {joiner} {items[-1]}"
+
+
+def proof(award: Optional[dict]) -> str:
+    """The claim an award can honestly make about itself."""
+    if not award or award.get("optimal", True):
+        return "Proven: no cheaper award satisfies the rules."
+    return (
+        f"Legal, and at most {percent(award['gap_pct'])} "
+        f"({money(award['tco'] - award['lower_bound'])}) above the cheapest possible."
+    )

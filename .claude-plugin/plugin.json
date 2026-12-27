@@ -1,0 +1,17 @@
+{
+  "name": "p2clpfd",
+  "version": "1.0.0",
+  "description": "Split purchases across suppliers at the lowest provable cost, under your sourcing rules. Needs SWI-Prolog and Python 3.9 or later.",
+  "author": { "name": "Ahmed Khalil Hafsi" },
+  "homepage": "https://github.com/ahmed-khalil-hafsi/P2CLPFD",
+  "repository": "https://github.com/ahmed-khalil-hafsi/P2CLPFD",
+  "license": "GPL-3.0",
+  "keywords": ["procurement", "sourcing", "allocation", "optimization", "prolog"],
+  "mcpServers": {
+    "p2clpfd": {
+      "command": "python3",
+      "args": ["-m", "p2clpfd", "mcp"],
+      "env": { "PYTHONPATH": "${CLAUDE_PLUGIN_ROOT}" }
+    }
+  }
+}

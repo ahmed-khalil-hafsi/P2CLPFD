@@ -1,0 +1,181 @@
+"""The MCP server: both protocol generations, and every tool."""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from p2clpfd import mcp
+from p2clpfd.model import COLUMNS
+from tests.helpers import BLOCKED, REPO, SAMPLE, TINY, TINY_MULTIPERIOD
+
+VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
+
+
+def request(method, params=None, version=None, id=1):
+    params = dict(params or {})
+    if version:
+        params["_meta"] = {VERSION_KEY: version}
+    return {"jsonrpc": "2.0", "id": id, "method": method, "params": params}
+
+
+def call(name, **arguments):
+    """One tool call, straight to the handler."""
+    return mcp.handle(request("tools/call", {"name": name, "arguments": arguments}))["result"]
+
+
+def answer(name, **arguments):
+    result = call(name, **arguments)
+    assert not result["isError"], result
+    assert json.loads(result["content"][0]["text"]) == result["structuredContent"]
+    return result["structuredContent"]
+
+
+class TestProtocol(unittest.TestCase):
+    def test_over_a_real_pipe(self):
+        lines = [
+            json.dumps(request("initialize", {"protocolVersion": "2025-06-18"})),
+            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            "{not json",
+            json.dumps(request("tools/call", {"name": "solve_allocation", "arguments": {"file": TINY}}, id=2)),
+        ]
+        proc = subprocess.run([sys.executable, "-m", "p2clpfd", "mcp"], input="\n".join(lines) + "\n",
+                              capture_output=True, text=True, cwd=REPO, timeout=60)
+        first, broken, solved = map(json.loads, proc.stdout.splitlines())
+        self.assertEqual(first["result"]["protocolVersion"], "2025-06-18")
+        self.assertEqual(broken["error"]["code"], -32700)
+        self.assertEqual(solved["result"]["structuredContent"]["tco"], 367)
+        self.assertEqual(proc.returncode, 0)
+
+    def test_initialize_offers_the_newest_version_it_shares(self):
+        result = mcp.handle(request("initialize", {"protocolVersion": "1999-01-01"}))["result"]
+        self.assertEqual(result["protocolVersion"], "2025-11-25")
+
+    def test_discover(self):
+        result = mcp.handle(request("server/discover", version=mcp.MODERN))["result"]
+        self.assertEqual(result["resultType"], "complete")
+        self.assertIn(mcp.MODERN, result["supportedVersions"])
+        self.assertIn("ttlMs", result)
+        self.assertEqual(result["cacheScope"], "public")
+
+    def test_modern_results_carry_what_the_spec_requires(self):
+        listed = mcp.handle(request("tools/list", version=mcp.MODERN))["result"]
+        self.assertEqual((listed["resultType"], listed["cacheScope"]), ("complete", "public"))
+        called = mcp.handle(request("tools/call", {"name": "validate_data", "arguments": {"file": TINY}},
+                                    version=mcp.MODERN))["result"]
+        self.assertEqual(called["resultType"], "complete")
+        self.assertNotIn("ttlMs", called)
+
+    def test_an_unknown_version_lists_the_known_ones(self):
+        error = mcp.handle(request("tools/list", version="2099-01-01"))["error"]
+        self.assertEqual(error["code"], -32022)
+        self.assertIn(mcp.MODERN, error["data"]["supported"])
+
+    def test_errors(self):
+        self.assertEqual(mcp.handle(request("nope"))["error"]["code"], -32601)
+        self.assertEqual(mcp.handle(request("tools/call", {"name": "nope"}))["error"]["code"], -32602)
+        self.assertEqual(mcp.handle(request("resources/read", {"uri": "x"}))["error"]["code"], -32602)
+        self.assertEqual(mcp.handle([])["error"]["code"], -32600)
+        self.assertIsNone(mcp.handle({"jsonrpc": "2.0", "method": "notifications/cancelled"}))
+
+    def test_tools_are_described_and_all_implemented(self):
+        self.assertEqual({t["name"] for t in mcp.TOOLS}, set(mcp._HANDLERS))
+        for tool in mcp.TOOLS:
+            self.assertGreater(len(tool["description"]), 60, tool["name"])
+            self.assertLessEqual(set(tool["inputSchema"]["required"]), set(tool["inputSchema"]["properties"]))
+            self.assertEqual(tool["annotations"]["readOnlyHint"], tool["name"] != "write_report")
+
+    def test_the_column_reference_covers_every_column(self):
+        text = mcp.handle(request("resources/read", {"uri": mcp.SCHEMA_URI}))["result"]["contents"][0]["text"]
+        for name in COLUMNS:
+            self.assertIn(f"| {name} |", text)
+
+
+class TestTools(unittest.TestCase):
+    def test_get_advice(self):
+        advice = answer("get_advice", file=SAMPLE)
+        self.assertEqual((advice["status"], advice["tco"]), ("ok", 19534))
+        self.assertTrue(all(f["say_to_user"] for f in advice["findings"]))
+        self.assertEqual(sum(s["spend"] for s in advice["spend_by_supplier"]), 19534)
+
+    def test_get_advice_when_nothing_is_possible(self):
+        advice = answer("get_advice", csv_text=BLOCKED)
+        self.assertEqual(advice["status"], "infeasible")
+        self.assertIn("capacity on p to 7", advice["findings"][0]["say_to_user"])
+
+    def test_solve_from_rows(self):
+        rows = [{"part": "p", "supplier": "a", "demand": 10, "unit_cost": 4.2, "capacity": 6},
+                {"part": "p", "supplier": "b", "demand": 10, "unit_cost": 5}]
+        award = answer("solve_allocation", rows=rows)
+        self.assertAlmostEqual(award["tco"], 45.2)
+        self.assertTrue(award["optimal"])
+        changed = answer("solve_allocation", rows=rows, changes=[{"supplier": "a", "capacity": None}])
+        self.assertAlmostEqual(changed["tco"], 42)
+
+    def test_solve_can_list_some_parts(self):
+        award = answer("solve_allocation", file=SAMPLE, parts=["part2"])
+        self.assertEqual([a["part"] for a in award["allocations"]], ["part2"])
+        self.assertEqual(award["tco"], 19534)
+        self.assertTrue(call("solve_allocation", file=SAMPLE, parts=["part9"])["isError"])
+
+    def test_solve_says_when_the_budget_is_the_problem(self):
+        self.assertEqual(answer("solve_allocation", file=SAMPLE, max_cost=1)["cheapest_tco"], 19534)
+        self.assertEqual(answer("solve_allocation", csv_text=BLOCKED, max_cost=1)["status"], "infeasible")
+
+    def test_explain_supplier(self):
+        reply = answer("explain_supplier", file=SAMPLE, supplier="supplier1", part="part1", share_pct=20)
+        self.assertEqual(reply["extra_cost"], 4750)
+        self.assertIn("4,750 more", reply["say_to_user"])
+
+    def test_targets_levers_scenarios(self):
+        self.assertEqual(answer("price_targets", file=SAMPLE)["targets"][0]["winning_quote"], 65)
+        self.assertEqual(answer("analyze_sensitivity", file=SAMPLE)["negotiation_levers"][0]["savings"], 736)
+        report = answer("compare_scenarios", file=SAMPLE,
+                        scenarios=[{"name": "dearer", "changes": [{"supplier": "supplier2", "unit_cost": "+10%"}]}])
+        self.assertEqual(report["deltas"], [{"name": "dearer", "delta": 264, "pct": 1.35}])
+        self.assertNotIn("allocations", report["results"][0])
+
+    def test_diagnose_reads_as_sentences(self):
+        fixes = answer("diagnose", csv_text=BLOCKED)["parts"][0]["fixes"]
+        self.assertEqual(fixes[0]["say_to_user"], "raise a's capacity on p to 7 (now 4)")
+        self.assertEqual(answer("diagnose", file=TINY)["status"], "feasible")
+
+    def test_the_rest_answer(self):
+        self.assertEqual(answer("validate_data", file=TINY)["status"], "ok")
+        self.assertEqual(len(answer("read_rules", file=SAMPLE)["parts"]), 2)
+        self.assertEqual(answer("solve_multiperiod", file=TINY_MULTIPERIOD)["tco"], 420)
+        trace = answer("solve_trace", file=SAMPLE, parts=["part1"])
+        self.assertEqual({v["part"] for p in trace["phases"] for v in p["vars"]}, {"part1"})
+
+    def test_write_report_will_not_overwrite_unasked(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "award.html")
+            self.assertEqual(answer("write_report", file=SAMPLE, output_path=path)["tco"], 19534)
+            self.assertTrue(os.path.getsize(path) > 5000)
+            self.assertIn("already exists", call("write_report", file=SAMPLE, output_path=path)["content"][0]["text"])
+            answer("write_report", file=SAMPLE, output_path=path, overwrite=True)
+
+    def test_mistakes_come_back_as_something_to_act_on(self):
+        for arguments, said in (
+            ({}, "exactly one of"),
+            ({"file": TINY, "csv_text": BLOCKED}, "exactly one of"),
+            ({"file": "/nope.csv"}, "nope.csv"),
+            ({"file": TINY, "budget": 5}, "no argument 'budget'"),
+            ({"csv_text": "a,b\n1,2\n"}, "part and supplier"),
+        ):
+            with self.subTest(arguments=arguments):
+                result = call("solve_allocation", **arguments)
+                self.assertTrue(result["isError"])
+                self.assertIn(said, result["content"][0]["text"])
+
+    def test_nothing_leaks_from_one_call_to_the_next(self):
+        answer("solve_allocation", file=SAMPLE, increment_pct=25)
+        self.assertEqual(answer("solve_allocation", file=SAMPLE)["tco"], 19534)
+        call("solve_allocation", csv_text="broken")
+        self.assertEqual(answer("solve_allocation", file=TINY)["tco"], 367)
+
+
+if __name__ == "__main__":
+    unittest.main()

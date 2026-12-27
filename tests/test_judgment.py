@@ -12,12 +12,13 @@ import unittest
 
 from p2clpfd.judgment import (
     advise,
-    assess_award_granularity,
+    assess_close_quotes,
     assess_concentration,
     assess_data_quality,
     assess_negotiation_levers,
-    assess_rebate_proximity,
     assess_exclusions,
+    assess_rebate_proximity,
+    assess_token_awards,
 )
 
 
@@ -203,27 +204,29 @@ class TestRebateProximity(unittest.TestCase):
         self.assertEqual(assess_rebate_proximity(sol, rebates), [])
 
 
-class TestAwardGranularity(unittest.TestCase):
-    def test_slow_solve_without_a_grid_gets_the_offer(self):
-        findings = assess_award_granularity(12.0, has_increment=False)
-        self.assertEqual(findings[0].kind, "suggest_award_grid")
-        self.assertEqual(findings[0].detail["suggested_pct"], 5)
+class TestTokenAwards(unittest.TestCase):
+    def test_a_one_unit_second_source_is_called_out(self):
+        sol = _solution(1000, [_part("p1", [_supplier("a", 999, 999), _supplier("b", 1, 1)])])
+        found = assess_token_awards(sol)
+        self.assertEqual(found[0].kind, "token_award")
+        self.assertIn("b gets only 1 of 1,000 p1", found[0].say_to_user)
 
-    def test_fast_solve_is_left_alone(self):
-        # Telling someone to change a model that already answers instantly
-        # is noise, not advice.
-        self.assertEqual(assess_award_granularity(0.4, has_increment=False), [])
+    def test_a_real_second_source_is_not(self):
+        sol = _solution(1000, [_part("p1", [_supplier("a", 900, 900), _supplier("b", 100, 100)])])
+        self.assertEqual(assess_token_awards(sol), [])
 
-    def test_existing_grid_is_not_re_offered(self):
-        self.assertEqual(assess_award_granularity(30.0, has_increment=True), [])
 
-    def test_unknown_timing_says_nothing(self):
-        self.assertEqual(assess_award_granularity(None, has_increment=False), [])
+class TestCloseQuotes(unittest.TestCase):
+    def _target(self, gap):
+        return {"targets": [{"supplier": "b", "part": "p1", "quoted_price": 10, "winning_quote": 9.8, "gap_pct": gap}]}
 
-    def test_offer_states_the_trade_off(self):
-        finding = assess_award_granularity(12.0, has_increment=False)[0]
-        self.assertIn("caveat", finding.detail)
-        self.assertTrue(all(100 % s == 0 for s in finding.detail["usable_steps"]))
+    def test_a_near_miss_is_an_opportunity(self):
+        found = assess_close_quotes(self._target(2.0))
+        self.assertEqual(found[0].severity, "opportunity")
+        self.assertIn("9.80", found[0].say_to_user)
+
+    def test_a_distant_quote_is_not(self):
+        self.assertEqual(assess_close_quotes(self._target(40.0)), [])
 
 
 class TestExclusions(unittest.TestCase):
@@ -253,7 +256,7 @@ class TestAdvise(unittest.TestCase):
             "issues": [{
                 "severity": "error",
                 "message": "Qualified suppliers can supply 80 but 100 are needed.",
-                "detail": "capacity_below_demand(p1,80,100)",
+                "kind": "capacity_below_demand",
             }],
         }
         report = advise(None, validation)
@@ -265,6 +268,17 @@ class TestAdvise(unittest.TestCase):
         report = advise(None, CLEAN)
         kinds = [f["kind"] for f in report["findings"]]
         self.assertIn("infeasible_unexplained", kinds)
+
+    def test_an_unproven_award_admits_it(self):
+        sol = {**_solution(1000, [_part("p1", [_supplier("a", 50, 500), _supplier("b", 50, 500)])]),
+               "optimal": False, "lower_bound": 990, "gap_pct": 1.0}
+        kinds = [f["kind"] for f in advise(sol, CLEAN)["findings"]]
+        self.assertIn("not_proven_optimal", kinds)
+
+    def test_running_out_of_time_is_not_called_impossible(self):
+        verdict = advise(None, CLEAN, timed_out=True)["verdict"]
+        self.assertIn("time allowed", verdict)
+        self.assertNotIn("No award satisfies", verdict)
 
     def test_data_errors_outrank_everything_in_the_verdict(self):
         sol = _solution(1000, [_part("p1", [_supplier("a", 100, 1000)])])

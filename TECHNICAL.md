@@ -1,305 +1,154 @@
-# Technical Documentation
+# Technical reference
 
-## Architecture
+[Columns](#columns) · [Python API](#python-api) · [What-ifs](#what-ifs) · [How it is built](#how-it-is-built) ·
+[How the engine works](#how-the-engine-works) · [Tests](#tests)
 
-```
-  facts.pl / CSV  ──>  csv_loader  ──>  solver  ──>  Allocation + TCO
-  (your data)          (parse)         (optimize)     (verified)
-```
+## Columns
 
-P2CLPFD is built on SWI-Prolog's CLP(FD) (Constraint Logic Programming over
-Finite Domains) library. The solver models procurement allocation as a
-finite-domain optimization problem with guaranteed optimality.
+One row per supplier and part. `part`, `supplier`, `demand` and `unit_cost` are required. Capitals, spaces and
+underscores in headings do not matter. Something true of the whole part or supplier can be written on one of its rows or
+on all of them, but two different values are an error.
 
-### Files
+| Column | Applies to | Meaning | Also read as |
+|---|---|---|---|
+| part | names the quote | Part, item or lot being bought. | item, sku, part_number, part_no, material, lot, component |
+| supplier | names the quote | Supplier making the quote. | vendor, bidder, manufacturer |
+| demand | the part | Units of this part to buy. Repeat it on each of the part's rows, or fill it once. | quantity, qty, volume, annual_volume, eau |
+| unit_cost | this supplier on this part | Quoted unit price. Decimals are fine. | price, unit_price, cost, quote, bid |
+| tier_from | this supplier on this part | This row's price applies from this many units. Use one row per price break. | price_break, break_qty, from_qty, tier_qty |
+| price_breaks | this supplier on this part | All price breaks in one cell: 1:4.20; 1000:3.90; 5000:3.60. | tiers, price_tiers, volume_breaks |
+| capacity | this supplier on this part | Most this supplier can deliver of this part. | max_qty, max_quantity |
+| moq | this supplier on this part | Minimum order. The supplier gets nothing or at least this much. | min_order, minimum_order, min_order_qty, minimum_order_quantity |
+| share_min | this supplier on this part | Least % of the part this supplier must win. Above 0 it guarantees them a place. | min_share |
+| share_max | this supplier on this part | Most % of the part this supplier may win. | max_share |
+| fixed_cost | this supplier on this part | One-off charge if the supplier is awarded the part, such as tooling. | tooling, tooling_cost, nre, setup_cost, one_off_cost |
+| lead_time | this supplier on this part | Quoted lead time in days. | lead_time_days |
+| min_suppliers | the part | Split the part across at least this many suppliers. |  |
+| max_suppliers | the part | Split the part across at most this many suppliers. |  |
+| dual_source | the part | yes means at least two suppliers. | dual_sourcing |
+| max_lead_time | the part | Suppliers slower than this are out. |  |
+| share_increment | the part | Award in steps of this % of demand. Must divide 100. | award_step |
+| required_certs | the part | Certificates a supplier must hold, separated by semicolons. | required_certifications |
+| holding_cost | the part | Cost of carrying one unit into the next period. |  |
+| noncost_adj | the supplier, everywhere | Added to every unit's cost for quality or risk. May be negative. | noncost_adjustment |
+| global_capacity | the supplier, everywhere | Most this supplier can deliver across all parts. | total_capacity |
+| global_share_cap | the supplier, everywhere | Most % of all volume this supplier may win. | max_global_share |
+| otif | the supplier, everywhere | Supplier's on-time-in-full record, %. |  |
+| certifications | the supplier, everywhere | Certificates the supplier holds, separated by semicolons. | certs |
+| rebate_threshold | the supplier, everywhere | Total units that earn the rebate. |  |
+| rebate_pct | the supplier, everywhere | % off the supplier's whole spend once the threshold is reached. |  |
+| region | the supplier, everywhere | Region the supplier ships from. |  |
+| fx_rate | the supplier's region | Price multiplier for the region, %. 105 adds 5%. |  |
+| logistics_cost | the supplier's region | Freight and duty per unit from the region. | freight |
+| route | the supplier, everywhere | Shipping corridor the supplier depends on. |  |
+| route_capacity | the supplier's route | Most units the corridor can carry. |  |
+| route_share_cap | the supplier's route | Most % of all volume allowed through the corridor. |  |
+| min_otif | everyone | Suppliers below this on-time record are out, everywhere. |  |
+| period | the row | Period number. Demand and capacity on the row then apply to that period. |  |
 
-| File | Purpose |
-|---|---|
-| `facts.pl` | Procurement data as Prolog facts |
-| `sample.csv` | Same data in CSV format |
-| `csv_loader.pl` | CSV parser → facts |
-| `solver.pl` | CLP(FD) optimization engine + verifier |
-| `scenarios.pl` | What-if scenario comparison |
-| `json_api.pl` | JSON conversion + HTTP server |
-| `tests.pl` | Test suite (20 tests) |
-| `main.pl` | Entry point (loads everything) |
-| `p2clpfd/` | Python package (janus-swi wrapper) |
+Landed unit cost is `unit_cost x fx_rate + logistics_cost + noncost_adj`. The total is landed cost plus one-off charges,
+less rebates. A rebate applies to the supplier's whole bill, one-off charges included.
 
-## Constraint modeling
-
-### Decision variables
-
-One finite-domain variable `Q` per `(Part, Supplier)` pair, representing the
-quantity allocated to that supplier for that part. Domain: `0..Demand`.
-
-Additionally, a binary variable `B` per pair (0 or 1) represents "is this
-pair active?" via reification: `B #= 1 #<==> Q #>= 1`.
-
-### Constraints
-
-```
-  DEMAND          PRICING           SOURCING        RISK
-  ┌──────┐       ┌──────────┐      ┌────────┐     ┌────────┐
-  │ Q1+Q2│       │ Flat     │      │ Share  │     │ Dual   │
-  │ =D   │       │ Tiered   │      │ Min/Max│     │ Min/Max│
-  │      │       │ Fixed    │      │  %     │     │ Supply │
-  └──┬───┘       │ Non-cost │      └───┬────┘     └───┬────┘
-     │           └─────┬────┘          │              │
-     └────────┬────────┴───────────────┘──────────────┘
-              v
-     ┌────────────────┐
-     │  CLP(FD) Solver │  labeling([min(TCO)])
-     └───────┬────────┘
-             v
-     ┌────────────────┐
-     │  Optimal TCO   │
-     └────────────────┘
-```
-
-| Constraint | How it's modeled |
-|---|---|
-| **Demand** | `sum(Qs, #=, Demand)` — exact fulfillment per part |
-| **Capacity** | `Q #=< Cap` per pair |
-| **MOQ** | `Q in 0 \/ Moq..sup` — gap domain: either 0 or ≥ MOQ |
-| **Share** | `MinPct * Demand #=< 100 * Q` and `100 * Q #=< MaxPct * Demand` |
-| **Global capacity** | `sum(SupplierQs, #=, Total)`, `Total #=< Cap` |
-| **Fixed costs** | `B #= 1 #<==> Q #>= 1`, cost += `B * Amount` |
-| **Min/max suppliers** | `sum(Bs, #>=, N)` / `sum(Bs, #=<, N)` per part |
-| **Global share** | `100 * SupplierTotal #=< Pct * TotalDemand` |
-
-### Tiered pricing
-
-Uses `element/3` + reified `#==>` constraints:
-
-```prolog
-TierVar in 1..N,
-element(TierVar, [Cost1, Cost2, ...], RawUnitCost),
-TierVar #= i #==> Q #>= Min_i,
-TierVar #= i #==> Q #=< Max_i,
-CostC #= Q * (RawUnitCost + NonCostAdjustment)
-```
-
-The solver picks the optimal tier as part of the optimization — no
-post-calculation or manual lookup.
-
-### Objective
-
-`TCO = Σ (Q * EffectiveUnitCost + B * FixedCost)` per pair, minimized via
-`labeling([min(TCO)], Vars)`.
-
-### Verification
-
-Every solution is checked against all constraints after labeling:
-- Demand sum matches
-- MOQ respected (0 or ≥ MOQ)
-- Capacity not exceeded
-- Share within bounds
-- Global capacity respected
-- Risk constraints (supplier count)
-- Global share cap
-- TCO recomputed independently
+A share minimum rounds up to a whole unit and a share maximum rounds down. An award step that does not divide the demand
+allows either whole unit next to it.
 
 ## Python API
 
 ```python
 from p2clpfd import Solver
 
-s = Solver()
-s.load_csv("quotes.csv")
-
-# Solve
-result = s.solve()
-# {"tco": 19534, "status": "ok", "allocations": [...]}
-
-# Solve with cost ceiling
-result = s.solve(max_cost=15000)  # None if infeasible
-
-# What-if scenarios
-results = s.compare_scenarios([
-    {"name": "baseline", "overrides": []},
-    {"name": "price_up", "overrides": [
-        {"cost_delta": ["supplier2", "part1", 10]}
-    ]},
-    {"name": "no_risk", "overrides": [
-        {"remove": "dual_source(part1)"},
-        {"remove": "max_global_share(supplier2,_)"}
-    ]},
-])
-# {"results": [...], "deltas": [...]}
-
-# Validate facts
-s.validate()
-# {"status": "ok"}
-
-# What the solver understood, defaults filled in
-s.rules()
-# {"parts": [{"part": "part1", "demand": 250, "quotes": [...]}], ...}
-
-# Round awards to 5% steps for every part without its own step
-s.set_award_grid(5)
-# {"requested": 5, "per_part": {}}
-
-# Verdict + ranked findings in plain procurement language
-s.advise()
-# {"verdict": "...", "findings": [...], "tco": 19534}
-
-# The same pipeline, keeping every piece — one solve serves all of it
-s.assess()
-# {"validation": ..., "solution": ..., "sensitivity": ..., "advice": ...}
-
-# The whole decision as one self-contained document
-from p2clpfd import report
-
-payload = report.build(s, "quotes.csv")          # JSON-safe, what --json emits
-with open("award.html", "w") as fh:
-    fh.write(report.render_html(payload))        # takes no solver, reads no files
+with Solver("quotes.csv", time_limit=60) as s:   # or Solver(rows), or s.load_text(csv)
+    award = s.solve()
 ```
 
-`report.render_html` is a pure function of the payload, so the presentation
-layer can be exercised without SWI-Prolog installed.
-
-### Override types
-
-| Type | Format | Effect |
-|---|---|---|
-| `set` | `{"set": "cost(supplier1,part1,50)"}` | Replace a fact |
-| `remove` | `{"remove": "dual_source(part1)"}` | Remove all matching facts |
-| `cost_delta` | `{"cost_delta": ["supplier2", "part1", 10]}` | Adjust price by +10% |
-| `demand_delta` | `{"demand_delta": ["part1", 10]}` | Adjust demand by +10% |
-
-Names are written exactly as in the CSV, capitals included —
-`{"set": "share(ABC,TI,70,70)"}` refers to part `ABC` and supplier `TI`. The
-fact text is parsed with every named variable bound to the atom it spells, so
-only `_` and `_Name` act as wildcards, which is what `remove` templates use.
-Percentages are whole numbers. An unknown or malformed override raises
-`ValueError` instead of being skipped.
-
-## HTTP API
-
-Start the server:
-
-```bash
-swipl -g "['main.pl','json_api.pl'], server(8080), thread_get_message(_)" &
-```
-
-### POST /solve
-
-```bash
-curl -s -X POST localhost:8080/solve \
-  -H "Content-Type: application/json" \
-  -d '{"csv_path":"sample.csv","max_cost":20000}'
-```
-
-Response:
-```json
-{
-  "tco": 19534,
-  "status": "ok",
-  "allocations": [
-    {"part":"part1","suppliers":[
-      {"supplier":"supplier2","qty":75,"unit_cost":13,"subtotal":975},
-      {"supplier":"supplier3","qty":175,"unit_cost":45,"subtotal":7875}
-    ]}
-  ]
-}
-```
-
-### POST /scenarios
-
-```bash
-curl -s -X POST localhost:8080/scenarios \
-  -H "Content-Type: application/json" \
-  -d '{"csv_path":"sample.csv","scenarios":[
-    {"name":"baseline","overrides":[]},
-    {"name":"no_cap","overrides":[{"remove":"max_global_share(supplier2,_)"}]}
-  ]}'
-```
-
-Response:
-```json
-{
-  "results": [
-    {"name":"baseline","status":"ok","tco":19534},
-    {"name":"no_cap","status":"ok","tco":13742}
-  ],
-  "deltas": [
-    {"name":"no_cap","delta":-5792,"pct":-30}
-  ]
-}
-```
-
-### POST /validate
-
-```bash
-curl -s -X POST localhost:8080/validate \
-  -H "Content-Type: application/json" \
-  -d '{"csv_path":"sample.csv"}'
-```
-
-### GET /health
-
-```bash
-curl -s localhost:8080/health
-```
-
-## Prolog API
-
-```prolog
-?- ['main.pl'].
-
-?- solve(A, TCO).                      % optimal allocation
-?- solve(A, TCO, 15000).               % with cost ceiling
-?- solve(A, TCO), print_allocation(A, TCO).  % pretty-print + verify
-?- validate_facts.                     % validate loaded facts
-
-?- compare_scenarios([
-|    baseline-[],
-|    price_up-[cost_delta(supplier2, part1, 10)],
-|    no_risk-[remove(dual_source(part1)), remove(max_global_share(supplier2, _))]
-|  ], Results), print_comparison(Results).
-
-?- load_csv('data.csv'), run.          % load CSV then solve
-```
-
-## Fact schema
-
-All quantities are absolute integers.
-
-| Fact | Meaning |
+| Method | Answers |
 |---|---|
-| `demand(Part, Qty)` | Total quantity of Part to source. |
-| `cost(Supplier, Part, UnitCost)` | Flat unit price. |
-| `price_tier(Supplier, Part, MinQty, MaxQty, UnitCost)` | Volume-based tiered pricing. Use `sup` for unbounded `MaxQty`. |
-| `capacity(Supplier, Part, MaxQty)` | Per-pair maximum. Absent = unlimited. |
-| `moq(Supplier, Part, MinQty)` | Minimum order quantity. Absent = 0. |
-| `share(Part, Supplier, MinPct, MaxPct)` | Strategy bounds as % of demand. |
-| `global_capacity(Supplier, MaxQty)` | Total across all parts. |
-| `noncost_adjustment(Supplier, Adj)` | Per-unit TCO adjustment. |
-| `fixed_cost(Supplier, Part, Amount)` | One-time charge when Q > 0. |
-| `min_suppliers(Part, N)` | Minimum supplier count. |
-| `max_suppliers(Part, N)` | Maximum supplier count. |
-| `dual_source(Part)` | Shorthand for min_suppliers = 2. |
-| `max_global_share(Supplier, Pct)` | Cap on % of total volume. |
+| `solve(max_cost=None, changes=None)` | The award: `tco`, `allocations`, `optimal`. None if no award is possible. |
+| `why(supplier, part, share_pct=, qty=)` | `awarded`, the `winning_quote`, and the `extra_cost` of giving them more. |
+| `targets(supplier=None, part=None, limit=25)` | The winning quote for every losing one. |
+| `sensitivity(step=None)` | `negotiation_levers`: what each rule costs, largest first. |
+| `compare_scenarios(list)` | `results` and `deltas` against the first scenario. |
+| `diagnose()` | When nothing is possible: each single change that would be `enough`. |
+| `validate()`, `rules()` | Problems in the data, and the rules as they were read. |
+| `advise()`, `assess()` | The verdict and findings, and everything they are based on. |
+| `solve_multiperiod()` | A plan per period, with stock carried. |
+| `solve_trace()` | What each supplier could still win after each kind of rule. |
+| `set_award_grid(5)` | Award in 5% steps. |
 
-## Testing
+When `optimal` is False, `lower_bound` and `gap_pct` say how much could still be saved at most. `SolveTimeout` means
+that time ran out before any award was found, which is not the same as impossible. Every error derives from
+`P2CLPFDError`; bad data is a `DataError`, which is also a `ValueError`.
+
+A `Solver` keeps one Prolog process. Calls from several threads take turns. For parallel work, use a solver each.
+
+## What-ifs
+
+A change names who it applies to and sets columns, exactly as a row would. Leave out the part to change every quote of a
+supplier, or the supplier to change a rule of the part.
+
+| As data | Typed | Meaning |
+|---|---|---|
+| `{"supplier": "TI", "unit_cost": "+10%"}` | `supplier=TI unit_cost=+10%` | Every TI price up 10% |
+| `{"part": "ABC", "supplier": "TI", "capacity": 500}` | `part=ABC supplier=TI capacity=500` | Set a value |
+| `{"supplier": "TI", "global_share_cap": null}` | `supplier=TI global_share_cap=none` | Lift a rule |
+| `{"supplier": "TI", "exclude": true}` | `supplier=TI exclude` | Leave a supplier out |
+| `{"part": "ABC", "supplier": "New", "unit_cost": 4}` | `part=ABC supplier=New unit_cost=4` | Add a quote |
+
+`+10%` on a column that is itself a percentage adds ten points. Separate typed changes with `;`. On the command line,
+name a scenario by putting `name:` in front. A change that names an unknown supplier, part or column is an error.
+
+## How it is built
+
+```
+cli.py  mcp.py  report.py         what people and agents see
+judgment.py  text.py              from an award to advice, in words
+solver.py                         the Python API
+sheet.py  model.py  changes.py    files, columns, what-ifs  ->  exact facts
+engine.py                         one swipl process, JSON lines over a pipe
+pl/server.pl  pl/ops.pl           the questions: solve, why, targets, levers, diagnose
+pl/model.pl                       what each rule means; every award is checked again here
+pl/alloc.pl                       the optimizer: integers in, integers out
+```
+
+Prolog runs as a separate process and not through a compiled bridge. Installing therefore compiles nothing, any
+SWI-Prolog from 9.0 works, and a crash or a timeout in the engine cannot take Python with it.
+
+The MCP server supports protocol versions 2024-11-05 to 2025-11-25, which open with `initialize`, and the stateless
+2026-07-28.
+
+## How the engine works
+
+Money and percentages are exact fractions, scaled to integers. There is no rounding error in a total and no tolerance in
+a rule.
+
+**One part.** Each quote becomes one or more ranges with a price and a fixed charge, so minimum orders, price breaks and
+tooling have the same form. Relaxing each to a straight line and filling demand from the cheapest gives a lower bound.
+Branching happens only where that answer breaks a rule. The work depends on the number of quotes, not of units.
+
+**Rules across parts that do not bind.** Every part is solved alone first. If the shared rules happen to hold, that is
+the optimum, and they cost nothing.
+
+**Rules across parts that bind.** Charging a price per unit against a full cap separates the parts again, and the total
+is then a proven lower bound for any price. A small linear program over the answers seen so far finds the best prices
+(column generation). A repair step turns the answers into a legal award, and branching closes what gap is left, with
+interval reasoning at each node to rule out options early.
+
+**Rebates.** The search first assumes a rebate without requiring its volume, which can only be too cheap and so is a
+valid bound. If the answer reaches the volume, it is right. If not, it splits into "reach it" and "pay full price".
+
+**Questions about an award.** A winning quote is found by asking what discount makes the cheapest award that uses the
+supplier break even, and repeating at that discount until nothing cheaper appears. A rule's cost comes from loosening it
+and solving again. A fix comes from removing one rule, then searching for the least it has to move.
+
+`solve` stops at a proven gap of one millionth of the total, or at the time limit. It says `optimal` only when the gap
+is zero.
+
+## Tests
 
 ```bash
-swipl -q -g run_tests -g halt main.pl tests.pl
+python -m unittest discover -s tests -t .
+python benchmarks/benchmark.py --random 200    # against HiGHS, needs scipy
 ```
 
-```
-=== Running Tests ===
-
-  PASS: basic_feasible
-  PASS: basic_demand_met
-  PASS: basic_optimal_tco
-  PASS: infeasible_no_capacity
-  ...
-=== Results: 20/20 passed, 0 failed ===
-```
-
-## Known limitations
-
-- `forall/2` must NOT be used to post CLP(FD) constraints — its negation-as-failure swallows them. Use direct recursion instead.
-- Full solution enumeration (`findall(TCO, solve(_,TCO), L)`) without `MaxCost` can be slow on large search spaces. Use `solve/2` for the optimum or `solve/3` with a ceiling.
-- Tiered pricing is not yet supported via CSV — use `facts.pl` for that.
+`tests/test_optimality.py` solves random events by trying every award and checks the engine's answers, its winning
+quotes, the savings it claims for each rule and its fixes. The brute-force checker shares no code with the engine.

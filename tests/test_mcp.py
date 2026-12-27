@@ -195,6 +195,13 @@ class TestTools(unittest.TestCase):
                            output_path=os.path.join(folder, "award.csv"))
         self.assertEqual((saved["tco"], len(saved["exceptions"])), (50, 1))
 
+    def test_quotes_a_correction_took_out_are_named(self):
+        text = "part,supplier,demand,unit_cost,Family\np,a,10,5,Shaft\np,b,10,6,Shaft\n"
+        bar = {"supplier": "a", "where": {"Family": "Shaft"}, "exclude": True}
+        self.assertEqual(answer("read_rules", csv_text=text, corrections=[bar])["excluded_by_corrections"], [bar])
+        self.assertNotIn("excluded_by_corrections", answer("read_rules", csv_text=text))
+        self.assertIn("pick parts by it, with where", json.dumps(answer("validate_data", csv_text=text)))
+
     def test_exceptions_can_be_counted_by_part(self):
         # p needs two suppliers and only late ones quote: two exceptions, on one part.
         rows = [{"part": "p", "supplier": s, "demand": 10, "unit_cost": c, "min_suppliers": 2, "lead_time": 60}

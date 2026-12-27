@@ -237,7 +237,8 @@ TOOLS = [
     _tool(
         "read_rules", "Read the rules back",
         "What the solver understood: demand and rules per part, each quote with its landed price after FX, freight "
-        "and adjustments, limits per supplier, and quotes excluded by qualification with the reason. A missing key "
+        "and adjustments, limits per supplier, and quotes excluded by qualification with the reason. Quotes that corrections "
+        "exclude are gone from the list, and excluded_by_corrections repeats those corrections. A missing key "
         "means no limit. Use it to confirm the rules with the user, and to see why a supplier is not considered.",
         _schema({}),
     ),
@@ -590,6 +591,13 @@ def _solve_trace(args: dict) -> dict:
     return trace
 
 
+def _read_rules(args: dict) -> dict:
+    rules = _load(args).rules()
+    # A quote that a correction takes out is gone before qualification, so excluded does not list it.
+    out = [c for c in args.get("corrections") or [] if c.get("exclude")]
+    return {**rules, "excluded_by_corrections": out} if out else rules
+
+
 def _write_award(args: dict) -> dict:
     from .report import award_csv
 
@@ -648,7 +656,7 @@ _HANDLERS: dict[str, Callable[[dict], dict]] = {
     "diagnose": _diagnose,
     "find_exceptions": _find_exceptions,
     "validate_data": lambda args: _load(args).validate(),
-    "read_rules": lambda args: _load(args).rules(),
+    "read_rules": _read_rules,
     "solve_multiperiod": _solve_multiperiod,
     "solve_trace": _solve_trace,
     "write_award": _write_award,

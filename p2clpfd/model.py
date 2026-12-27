@@ -693,7 +693,8 @@ def _match_headings(table: Table, event: Event) -> dict[str, str]:
             _note_remarks(table, event, heading)
         elif column is None:
             hint = "" if exact[heading] in _HARMLESS else closest(exact[heading], [*COLUMNS, *_ALIASES])
-            event.note(f"The column {heading!r} is not one P2CLPFD uses, so it was ignored.{hint}",
+            event.note(f"The column {heading!r} is not one P2CLPFD uses, so it was ignored.{hint}"
+                       + ("" if hint else " A correction can still pick parts by it, with where."),
                        "warning" if hint else "info")
         elif column in taken:
             if exact[heading] == column:

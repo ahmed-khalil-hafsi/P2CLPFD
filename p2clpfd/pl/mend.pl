@@ -166,12 +166,13 @@ flex_entries([], [], _, _, _, []).
 flex_entries([E|Es], [X|Xs], May, H, Pr, [f(J,T,X,Lo,Hi,P,V,R)|Fs]) :-
     E = e(J,T,_,Ms,_,_,_,_),
     (   X =:= 0
-    ->  Lo = 0, ( May == true, Ms = [m(1,Hi,V,0)|_] -> true ; Hi = 0, V = 0 )
+    ->  Lo = 0, ( May == true, Ms = [m(1,Hi,V,0)|_], \+ exceptional(T, 1) -> true ; Hi = 0, V = 0 )
     ;   entry_mode(Ms, X, m(Lo,Hi,V,_)) ),
-    Pr = p(Fa, ch(Al,Pi,Wait), Unit),
+    Pr = p(Fa, ch(Al,Pi,Wait,_), Unit),
+    ( H =:= 0 -> HT = 0 ; HT is H*T ),
     arg(J, Fa, K), arg(J, Al, A), arg(J, Pi, P0),
-    P is V*K - H*T*Unit,
-    R is V*A + P0 - H*T*Wait,
+    P is V*K - HT*Unit,
+    R is V*A + P0 - HT*Wait,
     flex_entries(Es, Xs, May, H, Pr, Fs).
 
 rebuild([], [], []).

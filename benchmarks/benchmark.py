@@ -4,6 +4,7 @@ How long P2CLPFD takes, and whether HiGHS agrees with it.
     python benchmarks/benchmark.py               time every case
     python benchmarks/benchmark.py --highs       also solve them with HiGHS (needs scipy)
     python benchmarks/benchmark.py --random 200  compare answers on 200 random events
+    python benchmarks/benchmark.py --exceptions 50   the same for the cheapest exceptions to a rule
     python benchmarks/benchmark.py --write DIR   write the events as CSV files
 
 Events are generated from fixed seeds, so everyone measures the same thing.
@@ -113,8 +114,17 @@ def shared_rules(rng: random.Random, rows: list[dict], names: list[str], rules: 
     return rows
 
 
-def highs(rows: list[dict], limit: float) -> tuple[str, float, float]:
-    """(status, cost, seconds) from HiGHS, on a model written independently of the engine."""
+def with_lead_times(rows: list[dict], seed: int, most: int) -> list[dict]:
+    """The same event, with a lead time on every quote and a limit on every part."""
+    rng = random.Random(seed)
+    days = {(r["supplier"], r["part"]): 5 * rng.randint(4, 16) for r in rows}
+    return [{**r, "lead_time": days[r["supplier"], r["part"]], "max_lead_time": most} for r in rows]
+
+
+def highs(rows: list[dict], limit: float, exceptions: int = 0) -> tuple[str, float, float]:
+    """(status, cost, seconds) from HiGHS, on a model written independently of the engine.
+
+    Up to `exceptions` awards may be too slow, or the only one on a part that asks for two."""
     import numpy as np
     from scipy.optimize import Bounds, LinearConstraint, milp
     from scipy.sparse import coo_matrix
@@ -159,10 +169,24 @@ def highs(rows: list[dict], limit: float) -> tuple[str, float, float]:
         won = variable()
         for i in members:
             constrain([(n + i, 1), (won, -1)], 0, 0)
+    exceptional: list[int] = []
     for members in by_part.values():
         first = rows[members[0]]
         constrain([(i, 1) for i in members], first["demand"], first["demand"])
-        constrain([(n + i, 1) for i in members], first.get("min_suppliers", 1), len(members))
+        need, made = first.get("min_suppliers", 1), []
+        if exceptions:
+            for i in members:
+                made.append(variable())
+                if rows[i].get("lead_time", 0) > first.get("max_lead_time", 999):
+                    constrain([(n + i, 1), (made[-1], -1)], -np.inf, 0)
+        else:
+            for i in members:
+                if rows[i].get("lead_time", 0) > first.get("max_lead_time", 999):
+                    upper[n + i] = 0
+        exceptional.extend(made)
+        constrain([(n + i, 1) for i in members] + [(e, 1) for e in made if need == 2], need, 2 * len(members))
+    if exceptional:
+        constrain([(e, 1) for e in exceptional], 0, exceptions)
     volume = sum(rows[m[0]]["demand"] for m in by_part.values())
     spend = {s: [(i, cost[i]) for i in m] + [(n + i, cost[n + i]) for i in m if cost[n + i]] for s, m in by_supplier.items()}
     everything = [term for terms in spend.values() for term in terms]
@@ -238,15 +262,49 @@ def show(name: str, answer: tuple[str, float, float]) -> str:
     return f"{name} {seconds:7.2f}s {status}" + (f" {cost:,.0f}" if cost == cost and cost is not None else "")
 
 
+def random_rules(rng: random.Random) -> dict:
+    return {k: rng.choice(v) for k, v in {
+        "cap": [0, 0, 25, 30, 40, 55], "moq": [0, 0.5, 1], "fixed": [0, 0.5, 1], "dual": [0, 0.5, 1],
+        "share_max": [0, 0.3], "share_min": [0, 0.1], "min_award": [0, 0.4],
+        "spend_share": [0, 0, 0, 30, 45, 60], "spend_cap": [0, 0, 0.5], "min_total": [0, 0, 0.5], "rebates": [0, 0, 1],
+        "group_min": [0, 0, 0, 25, 60], "max_total": [0, 0, 2, 3], "bundles": [0, 0, 1, 2], "demand": [(3, 12), (20, 400), (1000, 90000)]}.items()}
+
+
+def compare_exceptions(solver: Solver, count: int) -> int:
+    """Is each award the cheapest for its number of exceptions, and is the fewest really the fewest?"""
+    wrong = unproven = checked = 0
+    for seed in range(count):
+        rng = random.Random(seed)
+        rules = {**random_rules(rng), "share_min": 0}
+        rows = with_lead_times(event(seed, rng.randint(2, 8), rng.randint(2, 6), rules), seed, rng.choice([30, 45, 60]))
+        solver.load_rows(rows)
+        answer = solver.exceptions(["max_lead_time", "min_suppliers"], time_limit=20)
+        if not answer["complete"]:
+            unproven += 1
+            continue
+        # (exceptions allowed, the cost there should be), None where no award should exist
+        claims = [(o["exceptions"], o["tco"], o["optimal"]) for o in answer["options"]]
+        if answer["status"] == "infeasible":
+            claims.append((len(rows), None, True))
+        elif answer["fewest"]:
+            claims.append((answer["fewest"] - 1, None, True))
+        for allowed, cost, proven in claims:
+            status, best, _ = highs(rows, 15, allowed)
+            checked += 1
+            if status not in ("optimal", "infeasible") or not proven:
+                unproven += 1
+            elif (status == "optimal") != (cost is not None) or (cost and abs(best - cost) > max(0.01, 1e-7 * cost)):
+                wrong += 1
+                print("DISAGREE", seed, allowed, cost, status, best)
+    print(f"{count} random events, {checked} claims about exceptions: {wrong} disagreements, {unproven} not proven by both")
+    return wrong
+
+
 def compare_random(solver: Solver, count: int) -> int:
     wrong = unproven = feasible = 0
     for seed in range(count):
         rng = random.Random(seed)
-        rules = {k: rng.choice(v) for k, v in {
-            "cap": [0, 0, 25, 30, 40, 55], "moq": [0, 0.5, 1], "fixed": [0, 0.5, 1], "dual": [0, 0.5, 1],
-            "share_max": [0, 0.3], "share_min": [0, 0.1], "min_award": [0, 0.4],
-            "spend_share": [0, 0, 0, 30, 45, 60], "spend_cap": [0, 0, 0.5], "min_total": [0, 0, 0.5], "rebates": [0, 0, 1],
-            "group_min": [0, 0, 0, 25, 60], "max_total": [0, 0, 2, 3], "bundles": [0, 0, 1, 2], "demand": [(3, 12), (20, 400), (1000, 90000)]}.items()}
+        rules = random_rules(rng)
         rows = event(seed, rng.randint(1, 8), rng.randint(2, 6), rules)
         a, b = ours(solver, rows, 10), highs(rows, 15)
         feasible += b[0] == "optimal"
@@ -263,12 +321,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--highs", action="store_true")
     parser.add_argument("--random", type=int, metavar="N")
+    parser.add_argument("--exceptions", type=int, metavar="N")
     parser.add_argument("--write", metavar="DIR")
     parser.add_argument("--time-limit", type=float, default=20)
     args = parser.parse_args()
     with Solver() as solver:
         solver.load_rows(event(0, 1, 2, {}))
         solver.solve()  # start the engine, so no case pays for it
+        if args.exceptions:
+            return 1 if compare_exceptions(solver, args.exceptions) else 0
         if args.random:
             return 1 if compare_random(solver, args.random) else 0
         for i, (name, (parts, suppliers, rules)) in enumerate(CASES.items()):

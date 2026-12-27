@@ -12,7 +12,8 @@ minimizes the cost of
     row(Id, Sense, Bound, Weights, Plain)
         sum of Weight * Total =< Bound (le) or >= Bound (ge), over the totals
         in Weights = [Index-Weight, ...]. Total J is the units of class J and
-        total NClasses+J its spend. Plain is the list of classes when the row
+        total NClasses+J its spend. Total 2*NClasses+2 is the number of
+        exceptions, see block.pl. Plain is the list of classes when the row
         is a plain count of units, else `none`.
 
     sw(Classes, Lo, Hi, Levels)
@@ -63,7 +64,7 @@ Everything that decides is integer arithmetic, so "optimal" means optimal.
 
 %  What stays the same through the search, what one node adds to it, and what
 %  mend.pl needs of both. Each field has a reader, such as g_rows(G, Rows).
-:- record g(blocks, rows, sws, packs, in_pack, nc, unit, max_on, start, deadline, gap, ceil, level, grain).
+:- record g(blocks, rows, sws, packs, in_pack, nc, unit, max_on, start, deadline, gap, ceil, level, grain, size).
 :- record n(blocks, rows, bounds, scales, factors).
 
 %! optimize(+Event, +Options, -Result) is det.
@@ -82,12 +83,12 @@ optimize(event(Blocks, Rows0, Sws, Packs, NC, Unit, MaxOn), Options, Result) :-
     ( memberchk(gap(Gap), Options) -> true ; Gap = 0 ),
     class_limits(Blocks, NC, Maxes),
     exclude(slack_row(Maxes), Rows0, Rows),
-    spend_level(Blocks, Level),
+    spend_level(Blocks, Level, Size),
     grain(Rows, Sws, NC, Grain),
     ceiling_cost(Blocks, Unit, 0, Ceil),
     pack_flags(Packs, Blocks, InPack),
     get_time(T0),
-    G = g(Blocks, Rows, Sws, Packs, InPack, NC, Unit, MaxOn, T0, DL, Gap, Ceil, Level, Grain),
+    G = g(Blocks, Rows, Sws, Packs, InPack, NC, Unit, MaxOn, T0, DL, Gap, Ceil, Level, Grain, Size),
     S = st(none, none, Cut, 0, none),        % best cost, solution, cutoff, nodes, last polished
     branch([bb(0, Blocks, Sws, [], none)], G, S, LBEnd),
     S = st(U, Best, _, _, _),
@@ -108,24 +109,27 @@ zeros(N, T) :- length(L, N), maplist(=(0), L), T =.. [z|L].
 %  Row charges are whole multiples of 1/Grain. A charge on spend is a small
 %  fraction, so it needs a finer grain than a charge per unit.
 grain(Rows, Sws, NC, Grain) :-
-    findall(W, ( member(row(_,_,_,Ws,none), Rows), member(I-W0, Ws), I > NC, W is abs(W0) ), L),
+    findall(W, ( member(row(_,_,_,Ws,none), Rows), member(I-W0, Ws), I > NC, I =< 2*NC, W is abs(W0) ), L),
     (   L == [], \+ ( member(sw(_,_,_,Lv), Sws), member(lv(_,_,Sp,_), Lv), Sp > 0 )
     ->  Grain = 1024
     ;   max_list([1|L], W),
         Grain is 1048576 << max(0, msb(W) - 5)
     ).
 
-%  Typical spend per unit, to put rows on spend and on units on one scale.
-spend_level(Blocks, Level) :-
+%  Typical spend per unit and units per block, to put rows on spend, on units
+%  and on exceptions on one scale.
+spend_level(Blocks, Level, Size) :-
     findall(D-V, ( member(block(_,D,_,_,Es,_,_), Blocks), member(e(_,_,_,[m(_,_,P,_)|_],_,_,_,_), Es),
                    V is D*abs(P) ), DV),
     pairs_keys_values(DV, Ds, Vs), sum_list(Ds, D), sum_list(Vs, V),
-    Level is max(1.0, V / max(1, D)).
+    Level is max(1.0, V / max(1, D)),
+    length(Ds, N), Size is max(1.0, D / max(1, N)).
 
 class_limits(Blocks, NC, Maxes) :-
-    N is 2*NC, zeros(N, Maxes),
-    ( member(block(_,D,_,_,Es,_,_), Blocks), member(e(J,_,_,Ms,_,Hi,_,_), Es),
+    N is 2*NC + 2, zeros(N, Maxes),
+    ( member(block(_,D,_,_,Es,_,_), Blocks), member(e(J,T,_,Ms,_,Hi,_,_), Es),
       add_to(Maxes, J, min(Hi, D)),
+      ( member(m(L,_,_,_), Ms), exceptional(T, L) -> add_to(Maxes, N, 1) ; true ),
       findall(C, ( member(m(_,H,P,F), Ms), C is P*min(H,D) + F ), Cs), Cs \== [],
       max_list(Cs, C), add_to(Maxes, NC+J, C),
       fail ; true ).
@@ -157,9 +161,10 @@ pack_flags(Packs, Blocks, Flags) :-
 %% ------------------------------------------------------------------ %%
 
 %! totals(+Blocks, +Solution, +NC, -Totals)
-%  Units per class, spend per class, and what waiting saves on it all.
+%  Units per class, spend per class, what waiting saves on it all, and how
+%  many entries are exceptions.
 totals(Blocks, Sol, NC, Tot) :-
-    N is 2*NC + 1, zeros(N, Tot),
+    N is 2*NC + 1, N1 is N + 1, zeros(N1, Tot),
     add_totals(Blocks, Sol, NC, N, Tot).
 add_totals([], [], _, _, _).
 add_totals([block(_,_,_,_,Es,_,H)|Bs], [_-Xs|Ss], NC, N, Tot) :-
@@ -171,7 +176,8 @@ add_block([E|Es], [X|Xs], NC, H, N, Tot) :-
     ;   arg(1, E, J), arg(J, Tot, V), V1 is V + X, setarg(J, Tot, V1),
         entry_cost(E, X, C),
         K is NC + J, arg(K, Tot, W), W1 is W + C, setarg(K, Tot, W1),
-        ( H =:= 0 -> true ; arg(2, E, T), arg(N, Tot, Q), Q1 is Q + H*T*X, setarg(N, Tot, Q1) )
+        ( H =:= 0 -> true ; arg(2, E, T), arg(N, Tot, Q), Q1 is Q + H*T*X, setarg(N, Tot, Q1) ),
+        ( arg(2, E, Pd), exceptional(Pd, X) -> M is N + 1, arg(M, Tot, Y), Y1 is Y + 1, setarg(M, Tot, Y1) ; true )
     ),
     add_block(Es, Xs, NC, H, N, Tot).
 
@@ -500,43 +506,56 @@ narrow_entries([E|Es], Room, Need, [E1|Out], C0, C) :-
 %% ------------------------------------------------------------------ %%
 
 %! charged(+Rows, +Lam, +Factors, +Ctx, -Charge)
-%  Charge = ch(Alpha, Pi, Wait): what a coin of spend and a unit of each class
-%  cost once every row charges Lam, and what waiting a period is worth.
-charged(Rows, Lam, Fs, G, ch(Al, Pi, Wait)) :-
+%  Charge = ch(Alpha, Pi, Wait, Each): what a coin of spend and a unit of each
+%  class cost once every row charges Lam, what waiting a period is worth, and
+%  what an exception costs.
+charged(Rows, Lam, Fs, G, ch(Al, Pi, Wait, Each)) :-
     g_nc(G, GNc), g_grain(G, GGrain), g_unit(G, GUnit),
     NC = GNc, Gr = GGrain,
     Fs =.. [_|F0], maplist(times(Gr), F0, F1), Al =.. [al|F1],
     zeros(NC, Pi),
-    add_charges(Rows, Lam, NC, Al, Pi),
+    Once = each(0),
+    add_charges(Rows, Lam, NC, Al, Pi, Once),
+    Once = each(Each),
     Wait is Gr * GUnit.
 times(G, F, V) :- V is F*G.
 
-add_charges([], [], _, _, _).
-add_charges([row(_,S,_,Ws,_)|Rs], [L|Ls], NC, Al, Pi) :-
+add_charges([], [], _, _, _, _).
+add_charges([row(_,S,_,Ws,_)|Rs], [L|Ls], NC, Al, Pi, Once) :-
     ( S == le -> D = L ; D is -L ),
-    ( D =:= 0 -> true ; add_charge(Ws, D, NC, Al, Pi) ),
-    add_charges(Rs, Ls, NC, Al, Pi).
-add_charge([], _, _, _, _).
-add_charge([I-W|Ws], D, NC, Al, Pi) :-
+    ( D =:= 0 -> true ; add_charge(Ws, D, NC, Al, Pi, Once) ),
+    add_charges(Rs, Ls, NC, Al, Pi, Once).
+add_charge([], _, _, _, _, _).
+add_charge([I-W|Ws], D, NC, Al, Pi, Once) :-
     (   I =< NC
     ->  arg(I, Pi, V), V1 is V + D*W, setarg(I, Pi, V1)
-    ;   J is I - NC, arg(J, Al, V), V1 is V + D*W, setarg(J, Al, V1)
+    ;   I =< 2*NC
+    ->  J is I - NC, arg(J, Al, V), V1 is V + D*W, setarg(J, Al, V1)
+    ;   arg(1, Once, V), V1 is V + D*W, setarg(1, Once, V1)
     ),
-    add_charge(Ws, D, NC, Al, Pi).
+    add_charge(Ws, D, NC, Al, Pi, Once).
 
 charge_block(Ch, block(I,D,A,Z,Es0,Ne,H), block(I,D,A,Z,Es,Ne,0)) :-
     charge_entries(Es0, Ch, H, Es).
 charge_entries([], _, _, []).
 charge_entries([E0|Es0], Ch, H, [E|Es]) :-
     charge_entry(Ch, H, E0, E), charge_entries(Es0, Ch, H, Es).
-charge_entry(ch(Al,Pi,Wait), H, e(J,T,Z,Ms,Lo,Hi,_,_), E) :-
+charge_entry(ch(Al,Pi,Wait,Each), H, e(J,T,Z,Ms,Lo,Hi,_,_), E) :-
     arg(J, Al, A), arg(J, Pi, P0),
     ( H =:= 0 -> P1 = P0 ; P1 is P0 - Wait*H*T ),
-    (   Ms = [m(L,H1,P,0)]
+    (   Each =\= 0, compound(T)
+    ->  charge_each(Ms, T, A, P1, Each, Ms1),
+        entry(J, T, Z, Ms1, E, _)
+    ;   Ms = [m(L,H1,P,0)]
     ->  Q is A*P + P1, E = e(J,T,Z,[m(L,H1,Q,0)],Lo,Hi,Q,0)
     ;   charge_modes(Ms, A, P1, Ms1),
         entry(J, T, Z, Ms1, E, _)
     ).
+charge_each([], _, _, _, _, []).
+charge_each([m(L,H,P,F)|Ms], T, A, P1, Each, [m(L,H,Q,G)|Out]) :-
+    Q is A*P + P1,
+    ( exceptional(T, L) -> G is A*F + Each ; G is A*F ),
+    charge_each(Ms, T, A, P1, Each, Out).
 charge_modes([], _, _, []).
 charge_modes([m(L,H,P,F)|Ms], A, P1, [m(L,H,Q,G)|Out]) :-
     Q is A*P + P1, G is A*F, charge_modes(Ms, A, P1, Out).
@@ -680,7 +699,8 @@ bound(bb(LB0, Blocks0, Sws0, Warm, Mu), G, S, bb(LB, Blocks1, Sws, Lam1, Mu), Mi
     narrow(Blocks0, Sws0, G, Blocks, Sws, Rows),
     factors(Sws, GNc, GUnit, Fs),
     maplist(row_bound, Rows, Bs),
-    maplist(row_scale(GNc, GLevel), Rows, Scales),
+    g_size(G, GSize),
+    maplist(row_scale(GNc, GLevel, GSize), Rows, Scales),
     maplist(warm_charge(Warm), Rows, Start),
     N = n(Blocks, Rows, Bs, Scales, Fs),
     price_step(Start, N, G, S, LBs, Col),
@@ -725,8 +745,9 @@ switch_row(Sws, NC, row(Id, ge, B, Ws, Plain)) :-
 
 row_bound(row(_,S,B,_,_), V) :- ( S == le -> V = B ; V is -B ).
 row_activity(Tot, row(_,S,_,Ws,_), A) :- weigh(Ws, Tot, 0, V), ( S == le -> A = V ; A is -V ).
-row_scale(_, _, row(_,_,_,_,P), 1.0) :- P \== none, !.
-row_scale(NC, Level, row(_,_,_,Ws,_), Sc) :-
+row_scale(_, _, _, row(_,_,_,_,P), 1.0) :- P \== none, !.
+row_scale(NC, _, Size, row(_,_,_,[I-_],_), Sc) :- I > 2*NC, !, Sc is 1/Size.
+row_scale(NC, Level, _, row(_,_,_,Ws,_), Sc) :-
     findall(V, ( member(I-W, Ws), ( I > NC -> V is abs(W)*Level ; V is float(abs(W)) ) ), Vs),
     max_list([1.0|Vs], Sc).
 warm_charge(Warm, row(Id,_,_,_,_), L) :- ( memberchk(Id-L0, Warm) -> L = L0 ; L = 0 ).
@@ -739,7 +760,7 @@ within_bounds([A|As], [B|Bs]) :- A =< B, within_bounds(As, Bs).
 unit_scale(Blocks, Unit, Big) :-
     findall(V, ( member(block(_,D,_,_,Es,_,H), Blocks),
                  member(e(_,T,_,Ms,_,_,_,_), Es),
-                 member(m(_,_,P,F), Ms), V is abs(P) + abs(H*T) + abs(F) / max(1, D) ), Vs),
+                 member(m(_,_,P,F), Ms), ( H =:= 0 -> W = 0 ; W is abs(H*T) ), V is abs(P) + W + abs(F) / max(1, D) ), Vs),
     ( Vs == [] -> Big = 1.0 ; max_list(Vs, M), Big is (4.0 * M + 1.0) * Unit ).
 
 price_of(N, ILam, G, Ch) :-
@@ -792,10 +813,18 @@ whole_charge(Grain, L, Sc, I) :- I is max(0, round(L/Sc*Grain)).
 
 %  Build awards from the mix.
 make_awards(N, Mix, Ch, G, S) :-
-    n_blocks(N, NBlocks), n_rows(N, NRows), n_scales(N, NScales), n_factors(N, NFactors), g_nc(G, GNc), g_unit(G, GUnit), g_in_pack(G, GInPack), g_deadline(G, GDeadline),
+    n_blocks(N, NBlocks), n_rows(N, NRows0), n_scales(N, NScales0), n_factors(N, NFactors), g_nc(G, GNc), g_unit(G, GUnit), g_in_pack(G, GInPack), g_deadline(G, GDeadline),
+    movable(NRows0, NScales0, GNc, NRows, NScales),
     P = p(NBlocks, NRows, NScales, NFactors, Ch, GNc, GUnit, GInPack, GDeadline),
     forall(candidate(P, Mix, Sol),
            ( totals(NBlocks, Sol, GNc, Tot), offer(NBlocks, Sol, Tot, G, S) )).
+
+%  Moving units inside modes never changes how many exceptions there are.
+movable([], [], _, [], []).
+movable([R|Rs], [S|Ss], NC, Rs1, Ss1) :-
+    (   R = row(_,_,_,[I-_],_), I > 2*NC -> Rs1 = Rs2, Ss1 = Ss2
+    ;   Rs1 = [R|Rs2], Ss1 = [S|Ss2] ),
+    movable(Rs, Ss, NC, Rs2, Ss2).
 
 %! tighten(+N, +Lam, +Charge, +U, +Ctx, -Blocks) is semidet.
 %  Drop every option that, at these charges, would already cost more than
@@ -1106,9 +1135,9 @@ heads([[H|T]|Os], [H|Hs], [T|Ts]) :- heads(Os, Hs, Ts).
 disagree_entries([], _, _, _, _, _, _).
 disagree_entries([E|Es], Xss, Ws, NMax, I, K, Best) :-
     heads(Xss, Xs, Ts),
-    E = e(_,_,Z,Ms,_,_,_,_),
+    E = e(_,Pd,Z,Ms,_,_,_,_),
     (   ( Ms = [_], Z == nz ; Ms == []
-        ; Ms = [m(1,_,_,0)], NMax >= 1000 )      % 0 or 1 upwards is no choice
+        ; Ms = [m(1,_,_,0)], NMax >= 1000, \+ exceptional(Pd, 1) )      % 0 or 1 upwards is no choice
     ->  true
     ;   mode_ids(Xs, Ms, Ids),
         sort(Ids, [Low,_|_])

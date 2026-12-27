@@ -30,6 +30,15 @@ DEFAULT_TIME_LIMIT = 60.0
 #: A day. Longer is a typo.
 LONGEST_TIME_LIMIT = 86_400.0
 
+#: Rules an exception can be made to, as columns, with their names in the engine.
+LIFTABLE = {
+    "max_lead_time": "max_lead_time", "required_certs": "required_cert", "min_otif": "min_otif",
+    "min_suppliers": "min_suppliers", "share_max": "share_max", "min_award_pct": "min_award",
+    "capacity": "capacity", "moq": "moq",
+}
+#: Those the buyer set and can waive.
+BUYERS_RULES = tuple(r for r in LIFTABLE if r not in ("capacity", "moq"))
+
 Changes = Union[list, dict, str, None]
 
 
@@ -463,6 +472,51 @@ class Solver:
                 f for f in answer["across_parts_too"]
                 if (f["constraint"], f["supplier"], f["part"]) not in enough_alone
             ]
+        return answer
+
+    def exceptions(self, rules: Optional[list] = None, *, counts: Optional[list] = None,
+                   changes: Changes = None, time_limit: Optional[float] = None) -> dict:
+        """
+        The cheapest places to break a rule that cannot or should not hold everywhere.
+
+        An exception is one supplier's award on one part that breaks one or
+        more of `rules`. For each number of exceptions the award is the
+        cheapest there is, so nothing has to be tried by hand.
+
+        Args:
+            rules: which rules may be broken, from :data:`LIFTABLE`. Left out,
+                the buyer's own: everything but a supplier's capacity and
+                minimum order, which are not the buyer's to waive.
+            counts: which numbers of exceptions to price. Left out, the fewest
+                that allow an award, and 1, 2, 4 and 8 more.
+            changes: a what-if to apply first, such as the rule to test.
+
+        Returns:
+            ``status``: ok, infeasible when no number of exceptions to these
+            rules allows an award, or unknown. ``fewest``: the smallest number
+            that allows one (0 when none is needed), or None if time ran out
+            before that was proven. ``options``, fewest exceptions first and
+            each cheaper than the one before: an award as from :meth:`solve`,
+            with ``allowed``, the number of exceptions it could make,
+            ``exceptions``, the number it makes, and
+            ``awards_that_break_a_rule``, with what each breaks. ``allowed``
+            is None on the last one when it has no limit: more exceptions
+            would save nothing. ``not_covered`` names parts that ask
+            for more than two suppliers: that rule was kept there.
+        """
+        rules = list(BUYERS_RULES if rules is None else rules)
+        unknown = [r for r in rules if r not in LIFTABLE]
+        if unknown or not rules:
+            raise DataError(f"exceptions can be made to {', '.join(LIFTABLE)}, not to {', '.join(map(str, unknown)) or 'nothing'}")
+        if counts is not None and not (counts and all(type(c) is int and c >= 0 for c in counts)):
+            raise DataError(f"counts must be a list of whole numbers such as [1, 5, 10], not {counts!r}")
+        columns = [LIFTABLE[r] for r in dict.fromkeys(rules)]
+        answer = self._ask("exceptions", changes, time_limit, rules=columns, counts=counts)
+        names = {fact: column for column, fact in LIFTABLE.items()}
+        answer["rules"] = [names[c] for c in columns]
+        answer["options"] = [_award(o) for o in answer["options"]]
+        for option in answer["options"]:
+            option["awards_that_break_a_rule"].sort(key=lambda a: (a["part"], a["supplier"]))
         return answer
 
     # ── the data ──

@@ -8,6 +8,7 @@ The command line.
     p2clpfd sensitivity quotes.csv           which rules cost money?
     p2clpfd whatif quotes.csv "supplier=TI unit_cost=+10%"
     p2clpfd diagnose quotes.csv              no award possible: what would fix it?
+    p2clpfd exceptions quotes.csv            where would breaking a rule cost least?
     p2clpfd report quotes.csv -o award.html  the decision as a document
     p2clpfd verify award.html quotes.csv     does a saved award still hold?
     p2clpfd mcp                              the same, for agents
@@ -34,8 +35,8 @@ from typing import Any, Optional
 from . import __version__
 from .errors import DataError, EngineError, SolveTimeout, SwiPrologNotFound
 from .safety import printable, write_whole
-from .solver import DEFAULT_TIME_LIMIT, Solver
-from .text import fix, left_out, limit, listed, money, percent, price, proof, rule_name, units
+from .solver import BUYERS_RULES, DEFAULT_TIME_LIMIT, LIFTABLE, Solver
+from .text import broken, fix, left_out, limit, listed, money, no_fix, percent, price, proof, rule_name, units
 
 EXIT_OK = 0
 EXIT_NO_ANSWER = 1
@@ -233,7 +234,7 @@ def _render_diagnosis(report: dict) -> str:
             out.append("Any one of these is enough:" if len(fixes) > 1 else "This is enough:")
             out += [f"  - {fix(f)}" + (f", for a total of {money(f['tco'])}" if "tco" in f else "") for f in fixes]
         else:
-            out.append("No single change is enough: more than one rule has to give.")
+            out.append(no_fix(report))
     if report.get("fixes_for_all"):
         out.append("\nFor the whole event, any one of these is enough:")
         out += [f"  - {fix(f)}, for a total of {money(f['tco'])}" for f in report["fixes_for_all"]]
@@ -245,6 +246,53 @@ def _render_diagnosis(report: dict) -> str:
     hidden = report.get("blocked_parts", 0) - len(report.get("parts", []))
     if hidden > 0:
         out.append(f"\n{hidden} more parts are blocked too.")
+    if any(fixes for _, fixes in groups) and not report["complete"]:
+        out.append("\nTime ran out before every change was tried, so there may be more, and smaller ones.")
+    if any(
+            f["constraint"] in ("max_lead_time", "min_otif", "required_cert", "min_suppliers")
+            for _, fixes in groups for f in fixes):
+        out.append("\nTo keep the rules and break them in as few places as possible, run p2clpfd exceptions.")
+    return "\n".join(out)
+
+
+#: Exceptions listed for one award before the rest is only counted.
+_MOST_EXCEPTIONS = 12
+
+
+def _render_exceptions(report: dict) -> str:
+    options, rules = report["options"], listed(report["rules"], 10)
+    out = [_heading(f"Exceptions to {rules}")]
+    if report["status"] == "infeasible":
+        out.append("\nNo award is possible, however many exceptions are made. Other rules conflict too: run p2clpfd diagnose.")
+        return "\n".join(out)
+    if options and not options[-1]["exceptions"] and report["complete"]:
+        out.append(f"\nNo exception is needed, and none would save anything. Total: {money(options[-1]['tco'])}.")
+    else:
+        if report["fewest"]:
+            out.append(f"\nNo award keeps every rule. The fewest exceptions that allow one: {report['fewest']}.")
+        elif report["fewest"] is None:
+            out.append("\nTime ran out before the fewest exceptions were proven. More time may find an award with fewer.")
+        rows, before = [], None
+        for o in options:
+            rows.append([units(o["exceptions"]), money(o["tco"]), "" if before is None else money(before - o["tco"]),
+                         "" if o["optimal"] else f"at most {percent(o['gap_pct'])} above the cheapest"])
+            before = o["tco"]
+        unproven = any(r[3] for r in rows)
+        out += ["", _table(rows if unproven else [r[:3] for r in rows],
+                          ["exceptions", "cheapest total", "saves", *(["proof"] if unproven else [])])]
+        if options and options[-1]["allowed"] is None:
+            out.append("\nThe last line has no limit on exceptions: more would save nothing.")
+        for o in options:
+            made = o["awards_that_break_a_rule"]
+            if made and (len(made) <= _MOST_EXCEPTIONS or o is options[0]):
+                out.append(f"\nWith {len(made)}:")
+                out += [f"  - {a['part']} from {a['supplier']}, {units(a['qty'])} units: "
+                        f"{'; '.join(broken(b) for b in a['breaks'])}" for a in made[:_MOST_EXCEPTIONS]]
+                if len(made) > _MOST_EXCEPTIONS:
+                    out.append(f"  and {len(made) - _MOST_EXCEPTIONS} more, all in --json")
+    if report["not_covered"]:
+        out.append(f"\nNo exceptions to the number of suppliers were tried on {listed(report['not_covered'], 5)}: "
+                   "more than two are asked for there.")
     return "\n".join(out)
 
 
@@ -514,6 +562,14 @@ def cmd_diagnose(args: argparse.Namespace) -> int:
     return EXIT_OK if report["status"] == "feasible" else EXIT_NO_ANSWER
 
 
+def cmd_exceptions(args: argparse.Namespace) -> int:
+    report = _load(args).exceptions(args.rule, counts=args.count)
+    if report["status"] == "unknown" and not report["options"]:
+        raise SolveTimeout("no award was found in the time allowed")
+    _show(args, report, _render_exceptions(report))
+    return EXIT_OK if report["options"] else EXIT_NO_ANSWER
+
+
 def cmd_validate(args: argparse.Namespace) -> int:
     report = _load(args).validate()
     _show(args, report, _render_validation(report))
@@ -705,6 +761,12 @@ def build_parser() -> argparse.ArgumentParser:
     with_scenarios(p)
 
     command("diagnose", cmd_diagnose, "when no award is possible, the smallest changes that allow one")
+    p = command("exceptions", cmd_exceptions, "the cheapest places to break a rule that cannot hold everywhere")
+    p.add_argument("--rule", action="append", choices=list(LIFTABLE), metavar="RULE",
+                   help=f"a rule that may be broken: {', '.join(LIFTABLE)} (repeatable; default: "
+                        f"all but {' and '.join(r for r in LIFTABLE if r not in BUYERS_RULES)})")
+    p.add_argument("--count", action="append", type=int, metavar="N",
+                   help="price this many exceptions (repeatable; default: the fewest possible, and up to 8 more)")
     command("validate", cmd_validate, "check the data before deciding on it", solves=False)
     command("rules", cmd_rules, "read the rules back as the solver understands them")
     command("plan", cmd_plan, "buy across periods, carrying stock where it pays", "multiperiod")

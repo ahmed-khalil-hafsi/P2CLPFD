@@ -58,6 +58,7 @@ Start with `p2clpfd sample`, which writes an example `quotes.csv`.
 | Which of our rules cost money? | `p2clpfd sensitivity quotes.csv` |
 | What if supplier2 raises prices 10%? | `p2clpfd whatif quotes.csv "supplier=supplier2 unit_cost=+10%"` |
 | Why is no award possible, and what does each way out cost? | `p2clpfd diagnose quotes.csv` |
+| We can't have a 40-day lead time everywhere. Where do exceptions cost least? | `p2clpfd exceptions quotes.csv --fix max_lead_time=40` |
 | Is my data sound? | `p2clpfd validate quotes.csv` |
 | What rules did it read? | `p2clpfd rules quotes.csv` |
 | How did the rules narrow it down? | `p2clpfd trace quotes.csv` |

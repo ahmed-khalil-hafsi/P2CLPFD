@@ -28,7 +28,7 @@ from typing import Any, Optional
 from .audit import check, embed
 from .errors import EngineError
 from .safety import REPORT_MARK
-from .text import SHARE_RULES, fix, left_out, limit, money, percent, price, share, span
+from .text import SHARE_RULES, fix, left_out, limit, money, no_fix, percent, price, share, span
 
 # ── the reasoning ─────────────────────────────────────────────────────────
 
@@ -655,7 +655,7 @@ def _render_fixes(diagnosis: Optional[dict]) -> str:
             out.append('<p class="phase-why">Any one of these is enough.</p>')
             out.append(_table([("change", False)], [[_e(fix(f))] for f in group["fixes"]]))
         else:
-            out.append("<p>No single change is enough: more than one rule has to give.</p>")
+            out.append(f"<p>{no_fix(diagnosis)}</p>")
     return "".join(out)
 
 

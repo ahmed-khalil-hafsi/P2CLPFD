@@ -67,6 +67,51 @@ class TestNoAward(unittest.TestCase):
         self.assertEqual(fixes, {"a": 7, "b": 6})
 
 
+class TestTightLimits(unittest.TestCase):
+    def test_a_limit_with_no_room_at_all_still_gets_its_ways_out(self):
+        """Four suppliers and 25% of spend each is an equation in whole units: hard to settle, easy to loosen."""
+        rows = "part,supplier,demand,unit_cost\n" + "".join(
+            f"p{p},s{s},{331 + 97 * p},{(7 * p + 13 * s) % 11 + 20.37 + s}\n" for p in range(8) for s in range(4))
+        report = cli_json("diagnose", write(self, rows), "--fix", "spend_share_cap=25", "--time-limit", 8, expect=NO_AWARD)
+        self.assertTrue(report["fixes"])
+
+
+class TestExceptions(unittest.TestCase):
+    SLOW = (
+        "part,supplier,demand,unit_cost,lead_time,capacity\n"
+        "valve,acme,100,10,60,\nvalve,borex,100,14,50,\n"
+        "pump,acme,50,20,60,\npump,borex,50,30,20,\n"
+    )
+
+    def test_the_fewest_come_first_and_more_only_if_they_save(self):
+        path = write(self, self.SLOW)
+        report = cli_json("exceptions", path, "--fix", "max_lead_time=30")
+        self.assertEqual(report["fewest"], 1)
+        self.assertEqual([(o["exceptions"], o["tco"]) for o in report["options"]], [(1, 2500), (2, 2000)])
+        made = report["options"][0]["awards_that_break_a_rule"]
+        self.assertEqual(made, [{"part": "valve", "supplier": "acme", "qty": 100,
+                                 "breaks": [{"constraint": "max_lead_time", "actual": 60, "limit": 30}]}])
+        out = cli("exceptions", path, "--fix", "max_lead_time=30").stdout
+        self.assertIn("The fewest exceptions that allow one: 1.", out)
+        self.assertIn("valve from acme, 100 units: lead time 60 days, limit 30 days", out)
+
+    def test_where_a_rule_that_can_hold_costs_most(self):
+        report = cli_json("exceptions", write(self, self.SLOW), "--fix", "min_suppliers=2", "--count", 1)
+        self.assertEqual(report["fewest"], 0)
+        self.assertEqual([(o["exceptions"], o["tco"]) for o in report["options"]], [(0, 2014), (1, 2004), (2, 2000)])
+
+    def test_nothing_to_except(self):
+        self.assertIn("No exception is needed", cli("exceptions", write(self, self.SLOW)).stdout)
+
+    def test_other_rules_still_hold(self):
+        path = write(self, self.SLOW)
+        out = cli("exceptions", path, "--fix", "global_share_cap=10", expect=NO_AWARD).stdout
+        self.assertIn("however many exceptions", out)
+
+    def test_only_rules_that_can_be_broken_in_one_place(self):
+        cli("exceptions", TINY, "--rule", "global_share_cap", expect=BAD_INPUT)
+
+
 class TestQuestions(unittest.TestCase):
     def test_why_prices_a_loser(self):
         out = cli("why", SAMPLE, "supplier1", "part1", "--share", 20).stdout

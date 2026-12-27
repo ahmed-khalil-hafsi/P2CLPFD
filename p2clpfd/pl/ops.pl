@@ -54,6 +54,7 @@ op(levers, Req, DL, Res) :- levers(Req, DL, Res).
 op(why, Req, DL, Res) :- why(Req, DL, Res).
 op(targets, Req, DL, Res) :- targets(Req, DL, Res).
 op(diagnose, _, DL, Res) :- diagnose(DL, Res).
+op(exceptions, Req, DL, Res) :- exceptions(Req, DL, Res).
 op(why_not, _, DL, Res) :- why_not(DL, Res).
 op(validate, _, _, Res) :- validate(Res).
 op(rules, _, _, Res) :- rules(Res).
@@ -487,21 +488,25 @@ diagnose(DL, Res) :-
                 Blocked) )),
     (   Bad \== []
     ->  fixes(null, [deadline(DL)], DL, Whole),
-        Res0 = _{status:parts_blocked, blocked_parts:NB, parts:Blocked, fixes_for_all:Whole},
+        all_tried(DL, All),
+        Res0 = _{status:parts_blocked, blocked_parts:NB, parts:Blocked, fixes_for_all:Whole, complete:All},
         (   across_too(Bad, DL)
         ->  snapshot(( freed(Bad, Es), patch_facts(Es), fixes(null, [deadline(DL)], DL, Ks) )),
             findall(K, ( member(K0, Ks), without_cost(K0, K) ), Then),
             Res = Res0.put(across_parts_too, Then)
         ;   Res = Res0 )
-    ;   solvable([deadline(DL)])
+    ;   slice(DL, 4, T1), solvable([deadline(T1)])     % leave time to try the fixes
     ->  Res = _{status:feasible}
     ;   fixes(null, [deadline(DL)], DL, Fs0),
         fixes(any, [deadline(DL)], DL, Fs1),
         append(Fs0, Fs1, Fs),
-        get_time(T), nb_getval(gave_up, Short),
-        ( T < DL, Short == false -> All = true ; All = false ),
+        all_tried(DL, All),
         Res = _{status:portfolio_blocked, fixes:Fs, complete:All}
     ).
+
+all_tried(DL, All) :-
+    get_time(T), nb_getval(gave_up, Short),
+    ( T < DL, Short == false -> All = true ; All = false ).
 
 solvable(Opts) :- solve_model([any_award|Opts], award(_,_,_,_)).
 
@@ -684,6 +689,113 @@ bisect(I, Bad, Good, G, Fact, Opts, DL, X) :-
     ;   get_time(T1), T1 - T0 > 1
     ->  I2 is min(I1, 2), bisect(I2, Mid, Good, G, Fact, Opts, DL, X)   % hard from here on
     ;   bisect(I1, Mid, Good, G, Fact, Opts, DL, X)
+    ).
+
+%% ------------------------------------------------------------------ %%
+%%  exceptions: the cheapest places to break a rule                    %%
+%% ------------------------------------------------------------------ %%
+
+%! exceptions(+Req, +DL, -Res) is det.
+%
+%  One exception is one supplier's award on one part that breaks at least one
+%  of the rules in Req.rules. The optimizer counts them like any other limit
+%  across parts, so the award for a number of exceptions is the cheapest there
+%  is, not the best of some that were tried.
+%
+%  First without any, then with no limit on them, which shows the most they
+%  could save. If none is no award at all, find the fewest that allow one.
+%  Then allow more: as many as Req.counts lists, or 1, 2, 4, 8 more.
+exceptions(Req, DL, Res) :-
+    findall([add,excepted,R], ( member(R, Req.rules), liftable(R) ), Lift),
+    slice(DL, 4, D1), solve_checked([deadline(D1)], Strict),
+    slice(DL, 3, D2), with_exceptions(Lift, any, [deadline(D2)], Free, Most),
+    ( Strict = award(_,_,_,_) -> First = [pt(0,Strict,[])] ; First = [] ),
+    (   Free \= award(_,_,_,_)
+    ->  none_status(Free, St), Points = First, Fewest = null,
+        ( St == infeasible -> All = true ; All = false )
+    ;   St = ok, length(Most, N),
+        fewest(Strict, N, Lift, DL, K, All),
+        ( All == true -> Fewest = K ; Fewest = null ),
+        ( get_dict(counts, Req, Cs0) -> sort(Cs0, Cs) ; findall(C, ( member(X, [0,1,2,4,8]), C is K + X ), Cs) ),
+        findall(C, ( member(C, Cs), C >= K, C > 0, C < N ), Ks),
+        next_points(Ks, pt(null,Free,Most), First, Lift, DL, Next),
+        append(First, Next, Points)
+    ),
+    findall(J, ( member(Pt, Points), point_json(Pt, J) ), Js),
+    findall(P, ( memberchk([add,excepted,min_suppliers], Lift), parts(Ps), member(P, Ps), min_count(P, C), C > 2 ), Left),
+    Res = _{status:St, fewest:Fewest, options:Js, complete:All, not_covered:Left}.
+
+%  The N-th part of the time that is left.
+slice(DL, N, T) :- get_time(Now), T is Now + (DL - Now) / N.
+
+%! with_exceptions(+Lift, +Most, +Options, -Result, -Made) is det.
+%  Made = [at(Supplier,Part,Units)-[Rule-Actual-Limit, ...], ...].
+with_exceptions(Lift, Most, Opts, R, Made) :-
+    ( Most == any -> Es = Lift ; Es = [[add,max_exceptions,Most]|Lift] ),
+    snapshot(( patch_facts(Es), solve_model(Opts, R),
+               ( R = award(_,_,_,Award) -> made(Award, Most, Made) ; Made = [] ) )).
+
+%  Checked against the facts, like every other award.
+made(Award, Most, Made) :-
+    findall(At-B, broken_rule(Award, At, B), Bs),
+    keysort(Bs, Bs1), group_pairs_by_key(Bs1, Made),
+    length(Made, N),
+    (   ( award_violation(Award, V), \+ excused(Award, V)
+        ; Most \== any, N > Most, V = exceptions(N) )
+    ->  throw(error(system_error(illegal_award(V)), _))
+    ;   true
+    ).
+
+%! fewest(+Strict, +Enough, +Lift, +DL, -K, -Sure) is det.
+%  The fewest exceptions that allow an award: 0, or between one for every part
+%  that is impossible by itself and Enough, by bisection. Without an answer in
+%  time a number counts as too few, and K is not surely the fewest.
+fewest(award(_,_,_,_), _, _, _, 0, true) :- !.
+fewest(Strict, Enough, Lift, DL, K, Sure) :-
+    snapshot(( patch_facts([[add,ignore_portfolio]]), slice(DL, 4, D), blocked(D, Bad) )),
+    get_time(T), length(Bad, NB),
+    ( T < D -> Low is max(1, min(NB, Enough)) ; Low = 1 ),
+    ( Strict == infeasible -> Sure0 = true ; Sure0 = false ),
+    fewest_between(Low, Enough, Lift, DL, Sure0, K, Sure).
+fewest_between(K, K, _, _, Sure, K, Sure) :- !.
+fewest_between(Low, High, Lift, DL, Sure0, K, Sure) :-
+    Mid is (Low + High) // 2,
+    slice(DL, 6, D),
+    with_exceptions(Lift, Mid, [any_award,deadline(D)], R, Made),
+    (   R = award(_,_,_,_)
+    ->  length(Made, High1), fewest_between(Low, High1, Lift, DL, Sure0, K, Sure)
+    ;   ( R == infeasible -> Sure1 = Sure0 ; Sure1 = false ),
+        Low1 is Mid + 1, fewest_between(Low1, High, Lift, DL, Sure1, K, Sure)
+    ).
+
+%! next_points(+Counts, +Free, +Before, +Lift, +DL, -Points) is det.
+%  pt(Allowed, Result, Made): the cheapest award with that many exceptions
+%  allowed, left out if fewer do as well. Free is the one with no limit.
+next_points(Ks, Free, Before, Lift, DL, Points) :-
+    Free = pt(_,award(_,Least,_,_),_),
+    (   last(Before, pt(_,award(_,Last,_,_),_)), Last =< Least
+    ->  Points = []
+    ;   ( Ks == [] ; past(DL) )
+    ->  Points = [Free]
+    ;   Ks = [K|Ks1], slice(DL, 3, D),
+        with_exceptions(Lift, K, [deadline(D)], R, Made),
+        (   R = award(_,Cost,_,_), \+ ( last(Before, pt(_,award(_,Prev,_,_),_)), Prev =< Cost )
+        ->  Points = [pt(K,R,Made)|More], next_points(Ks1, Free, [pt(K,R,Made)], Lift, DL, More)
+        ;   next_points(Ks1, Free, Before, Lift, DL, Points)
+        )
+    ).
+past(DL) :- get_time(T), T >= DL.
+
+point_json(pt(Allowed,R,Made), J) :-
+    result_json(R, J0),
+    findall(_{supplier:S, part:P, qty:Q, breaks:Bs},
+            ( member(at(S,P,Q)-Rs, Made), findall(B, ( member(X, Rs), broken_json(X, B) ), Bs) ), Es),
+    length(Es, N),
+    J = J0.put(_{exceptions:N, allowed:Allowed, awards_that_break_a_rule:Es}).
+broken_json(Rule-Actual-Limit, _{constraint:Rule, actual:A, limit:L}) :-
+    ( Rule == min_otif -> ( Actual == unknown -> A = null ; pct(Actual, A0), num(A0, A) ), pct(Limit, L0), num(L0, L)
+    ; Actual == unknown -> A = null, L = Limit
+    ; limit_json(Rule, Limit, L), ( share_rule(Rule) -> limit_json(Rule, Actual, A) ; Rule == required_cert -> A = null ; A = Actual )
     ).
 
 %% ------------------------------------------------------------------ %%

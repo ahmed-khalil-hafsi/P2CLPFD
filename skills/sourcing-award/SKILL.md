@@ -37,8 +37,12 @@ remembered between calls.
 | Exactly two | add `"max_suppliers": 2` |
 | Keep Acme on the valve with at least 30% | `{"supplier": "Acme", "part": "valve", "share_min": 30}` |
 | Everything within 45 days | `{"max_lead_time": 45}` |
+| Valve bodies always need two suppliers | `{"where": {"Description": "Valve body"}, "min_suppliers": 2}` |
+| No shafts from Acme | `{"supplier": "Acme", "where": {"Description": "Shaft"}, "exclude": true}` |
+| Brno delivers in 35 days | `{"supplier": "Brno", "lead_time": 35}` |
 | Do not use Acme | `{"supplier": "Acme", "exclude": true}` |
 
+- `where` picks every part whose row says that in another column of the file. `part` can also be a list.
 - `share_min` promises a named supplier a place. "The smaller one gets at least 20%" names nobody, so it is
   `min_award_pct`.
 - `global_share_cap` is a share of units. Resource `p2clpfd://columns` lists every rule there is. If the user's rule is
@@ -54,7 +58,7 @@ false, say how far from proven it is. Then follow the question:
 
 | The user asks | Call |
 |---|---|
-| Who gets how much? | `solve_allocation` |
+| Who gets how much? | `solve_allocation`. `write_award` saves the complete list: use it whenever the user wants one. |
 | Why did X lose? What if we give X 30%? | `explain_supplier` |
 | What should we ask the others for? | `price_targets` |
 | What does this rule cost us? | `compare_scenarios`, with the rule set to null |
@@ -68,8 +72,10 @@ re-awarding. Say first if the file shows the old price is still valid.
 
 ## 4. Watch for
 
-- A supplier must never see a rival's price. `explain_supplier` marks a winning price that is one (`keep_private`):
-  give the user the figure, and give the supplier at most "not competitive on price".
+- A supplier must never see a rival's price, and a winning price is worked out from rival quotes. Give the figure to
+  the user. What the supplier hears is "not competitive on price", unless the user decides otherwise.
+- `notes_in_file` repeats what people wrote around the table: how long prices are valid, a drawing revision, a failed
+  audit. Tell the user what bears on the award.
 - A token second source. "At least two suppliers" is met by one unit to the second. If advice flags it, suggest
   `min_award_pct` and price it with `compare_scenarios`.
 - A winning price is where a supplier starts to win with everything else unchanged. `would_win_qty` says how much.

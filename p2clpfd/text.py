@@ -108,8 +108,14 @@ def listed(items: list, most: int = 3, joiner: str = "and") -> str:
 def proof(award: Optional[dict]) -> str:
     """The claim an award can honestly make about itself."""
     if not award or award.get("optimal", True):
-        return "Proven: no cheaper award satisfies the rules."
-    return (
-        f"Legal, and at most {percent(award['gap_pct'])} "
-        f"({money(award['tco'] - award['lower_bound'])}) above the cheapest possible."
-    )
+        claim = "Proven: no cheaper award satisfies the rules."
+    else:
+        claim = (f"Legal, and at most {percent(award['gap_pct'])} "
+                 f"({money(award['tco'] - award['lower_bound'])}) above the cheapest possible.")
+    return claim + left_out(award)
+
+
+def left_out(award: Optional[dict]) -> str:
+    """The parts an award says nothing about, or nothing."""
+    parts = (award or {}).get("left_out")
+    return f" NOT INCLUDED, because no demand is given: {listed(parts, 10)}." if parts else ""

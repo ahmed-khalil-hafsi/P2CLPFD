@@ -85,7 +85,7 @@ class TestProtocol(unittest.TestCase):
         for tool in mcp.TOOLS:
             self.assertGreater(len(tool["description"]), 60, tool["name"])
             self.assertLessEqual(set(tool["inputSchema"]["required"]), set(tool["inputSchema"]["properties"]))
-            self.assertEqual(tool["annotations"]["readOnlyHint"], tool["name"] != "write_report")
+            self.assertEqual(tool["annotations"]["readOnlyHint"], not tool["name"].startswith("write_"))
 
     def test_the_column_reference_covers_every_column(self):
         text = mcp.handle(request("resources/read", {"uri": mcp.SCHEMA_URI}))["result"]["contents"][0]["text"]
@@ -175,6 +175,26 @@ class TestTools(unittest.TestCase):
         self.assertIn("diagnose", nobody["next"])
         self.assertEqual(dearer["suppliers"][0], {"supplier": "b", "units": 10, "units_pct": 100, "spend": 50,
                                                   "spend_pct": 100})
+
+    def test_a_long_award_says_it_is_cut_and_can_be_saved_whole(self):
+        rows = [{"part": f"p{i}", "supplier": s, "demand": 10, "unit_cost": c} for i in range(50)
+                for s, c in (("=a", 1), ("b", 2))]
+        cut = answer("solve_allocation", rows=rows)
+        self.assertEqual((next(iter(cut)), len(cut["allocations"]), cut["parts_not_listed"]), ("incomplete", 40, 10))
+        whole = answer("solve_allocation", rows=rows, parts=[r["part"] for r in rows[::2]])
+        self.assertEqual(len(whole["allocations"]), 50)
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "award.csv")
+            self.assertEqual(answer("write_award", rows=rows, output_path=path)["lines"], 50)
+            with open(path, encoding="utf-8") as fh:
+                lines = fh.read().splitlines()
+            self.assertEqual((len(lines), lines[1]), (51, "p0,'=a,10,1,10,0"))
+            self.assertTrue(call("write_award", rows=rows, output_path=path)["isError"])
+            answer("write_award", rows=rows, output_path=path, overwrite=True)
+            theirs = os.path.join(folder, "quotes.csv")
+            with open(theirs, "w", encoding="utf-8") as fh:
+                fh.write("part,supplier\n")
+            self.assertTrue(call("write_award", rows=rows, output_path=theirs, overwrite=True)["isError"])
 
     def test_a_winning_price_that_is_a_rivals_quote_is_marked(self):
         rows = [{"part": "p", "supplier": "a", "demand": 10, "unit_cost": 4},

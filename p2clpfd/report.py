@@ -1,14 +1,15 @@
 """
 The award as a document you can hand to someone else.
 
-An award gets questioned later: by the supplier who lost, by a stakeholder who
+An award gets questioned later: by a stakeholder who
 wanted their incumbent, by an auditor who was not in the room. That person
 needs a document. This renders one file with the verdict, the award, the
 negotiation agenda, any what-ifs and the reasoning, stamped with the source
 file's checksum and the command that made it.
 
 Nothing is loaded from anywhere: it opens from an email attachment on a
-locked-down laptop, and it prints.
+locked-down laptop, and it prints. It names every supplier's prices, so it is
+for the buyer's side of the table only.
 
     build(solver, "quotes.csv")   -> the payload, a JSON-safe dict
     render_html(payload)          -> one HTML document
@@ -17,12 +18,17 @@ locked-down laptop, and it prints.
 from __future__ import annotations
 
 import datetime
-import hashlib
+import csv
 import html
+import io
+import json
 import os
 from typing import Any, Optional
 
-from .text import SHARE_RULES, fix, limit, money, percent, price, share, span, units
+from .audit import check, embed
+from .errors import EngineError
+from .safety import REPORT_MARK
+from .text import SHARE_RULES, fix, left_out, limit, money, percent, price, share, span, units
 
 # ── the reasoning ─────────────────────────────────────────────────────────
 
@@ -233,15 +239,6 @@ def _e(text: Any) -> str:
 # ── assembling the payload ────────────────────────────────────────────────
 
 
-def _checksum(path: str) -> Optional[str]:
-    """SHA-256 of the input, so the report names the exact file it read."""
-    try:
-        with open(path, "rb") as fh:
-            return hashlib.sha256(fh.read()).hexdigest()
-    except OSError:
-        return None
-
-
 def summarize_trace(trace: dict) -> Optional[dict]:
     """
     Reduce a trace to the ranges each rule changed.
@@ -306,6 +303,21 @@ def _award_summary(solution: Optional[dict]) -> dict:
     }
 
 
+def award_csv(solution: dict) -> str:
+    """The award as a table for a spreadsheet, one line per part and supplier."""
+    from .safety import AWARD_HEADER
+
+    out = io.StringIO()
+    out.write(AWARD_HEADER + "\n")
+    writer = csv.writer(out, lineterminator="\n")
+    for entry in solution["allocations"]:
+        for row in entry["suppliers"]:
+            # A name that starts like a formula would run as one in Excel.
+            names = ["'" + n if n[:1] in "=+-@" else n for n in (entry["part"], row["supplier"])]
+            writer.writerow([*names, row["qty"], row["unit_cost"], row["subtotal"], row["fixed_cost"]])
+    return out.getvalue()
+
+
 def build(
     solver,
     csv_path: str,
@@ -336,6 +348,12 @@ def build(
     if include_trace and solution is not None:
         trace = summarize_trace(solver.solve_trace())
 
+    if solution is not None:
+        # The engine checked this award too. This is a second opinion, in another language.
+        found = check(solver.event, solution, solver.award_grid)
+        if found["problems"]:
+            raise EngineError(f"the award failed the check before writing it down: {' '.join(found['problems'][:3])}")
+
     comparison = solver.compare_scenarios(scenarios) if scenarios else None
 
     from . import __version__
@@ -346,11 +364,11 @@ def build(
         .isoformat(timespec="seconds"),
         "version": __version__,
         "command": command,
-        "source": {
-            "path": os.path.abspath(csv_path),
-            "name": os.path.basename(csv_path),
-            "sha256": _checksum(csv_path),
+        "engine": f"SWI-Prolog {solver.engine_version()}",
+        "source": solver.source or {
+            "path": os.path.abspath(csv_path), "name": os.path.basename(csv_path), "sheet": None, "sha256": None,
         },
+        "corrections": solver.corrections,
         "verdict": assessment["advice"]["verdict"],
         "findings": assessment["advice"]["findings"],
         "tco": assessment["advice"]["tco"],
@@ -872,12 +890,29 @@ def _subtitle(payload: dict) -> str:
     if steps:
         scope += f" and splits volume in steps of {'/'.join(percent(s) for s in sorted(steps))}"
     if award.get("optimal", True):
-        return f"Proven to be the cheapest award that {scope}."
+        return f"Proven to be the cheapest award that {scope}.{_e(left_out(award))}"
     gap = money(award["tco"] - award["lower_bound"])
     return (
         f"An award that {scope}. It is at most {gap} ({percent(award['gap_pct'])}) "
-        f"above the cheapest one possible."
+        f"above the cheapest one possible.{_e(left_out(award))}"
     )
+
+
+def _repeatable(payload: dict) -> str:
+    """What someone who runs it again should expect, and no more."""
+    award = payload.get("allocation")
+    if award and not award.get("optimal", True):
+        return ("The solve stopped at its time limit, so a faster or slower computer can find a different award "
+                "that keeps the same rules.")
+    return "The same file and settings give the same cost."
+
+
+def _render_corrections(payload: dict) -> str:
+    changes = payload.get("corrections")
+    if not changes:
+        return ""
+    return "<p>Changed after reading the file:</p>" + "".join(
+        f"<code>{_e(c if isinstance(c, str) else json.dumps(c, ensure_ascii=False))}</code>" for c in changes)
 
 
 def render_html(payload: dict) -> str:
@@ -925,12 +960,19 @@ def render_html(payload: dict) -> str:
         f"<p>Produced by:</p><code>{_e(command)}</code>" if command else ""
     )
 
+    engine = f" on {payload['engine']}" if payload.get("engine") else ""
+    # The name is enough to find the file. Its folder can name people and projects.
+    origin = source.get("name", "")
+    if source.get("sheet"):
+        origin += f" [{source['sheet']}]"
     subtitle = _subtitle(payload)
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+{REPORT_MARK}
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
 <title>{title}</title>
 <style>{_CSS}</style>
 </head>
@@ -943,14 +985,17 @@ def render_html(payload: dict) -> str:
 </header>
 {body}
 <footer>
-  <p>Generated {_e(generated)} by P2CLPFD {_e(payload.get("version", ""))} from
-     <span class="mono">{_e(source.get("path", ""))}</span>, which had
+  <p>Generated {_e(generated)} by P2CLPFD {_e(payload.get("version", ""))}{_e(engine)} from
+     <span class="mono">{_e(origin)}</span>, which had
      SHA-256 <span class="mono">{_e(checksum)}</span>. The solve took
      {_e(payload.get("solve_seconds", 0))}s.</p>
   {reproduce}
-  <p>The same command on a file with that checksum gives the same cost. If
-     the checksum differs, the data changed and so may the award.</p>
+  {_render_corrections(payload)}
+  <p>To check this award against that file, run <span class="mono">p2clpfd verify</span> with this
+     document and the file. {_repeatable(payload)}</p>
+  <p>This document holds every supplier's prices. Do not send it to a supplier.</p>
 </footer>
+{embed(payload)}
 </div>
 </body>
 </html>

@@ -9,6 +9,7 @@ The command line.
     p2clpfd whatif quotes.csv "supplier=TI unit_cost=+10%"
     p2clpfd diagnose quotes.csv              no award possible: what would fix it?
     p2clpfd report quotes.csv -o award.html  the decision as a document
+    p2clpfd verify award.html quotes.csv     does a saved award still hold?
     p2clpfd mcp                              the same, for agents
 
 Everything takes --json, and - instead of a file reads CSV from stdin.
@@ -32,8 +33,9 @@ from typing import Any, Optional
 
 from . import __version__
 from .errors import DataError, EngineError, SolveTimeout, SwiPrologNotFound
+from .safety import printable, write_whole
 from .solver import DEFAULT_TIME_LIMIT, Solver
-from .text import fix, limit, listed, money, percent, price, proof, rule_name, units
+from .text import fix, left_out, limit, listed, money, percent, price, proof, rule_name, units
 
 EXIT_OK = 0
 EXIT_NO_ANSWER = 1
@@ -83,6 +85,7 @@ def _signed(value: float) -> str:
 
 
 def _out(text: str) -> None:
+    text = printable(text)
     sys.stdout.write(text if text.endswith("\n") else text + "\n")
 
 
@@ -268,6 +271,28 @@ def _render_plan(plan: dict) -> str:
     return "\n".join(out)
 
 
+_RESULTS = {"passed": "ok  ", "failed": "FAIL", "skipped": "  - "}
+
+
+def _render_verify(result: dict) -> str:
+    headline = "The award holds" if result["status"] == "ok" else "The award does NOT hold"
+    out = [_heading(headline)]
+    out += [f"  {_RESULTS[c['result']]}  {c['name']}: {c['message']}" for c in result["checks"]]
+    out.append(f"\nRecorded in the report: total cost {money(result['tco'])}, made {result['generated_at']} with "
+               f"P2CLPFD {result['version']}.")
+    if result["award_step"]:
+        out.append(f"Awards were limited to steps of {percent(result['award_step'])}, which can cost more than a free split.")
+    if result["corrections"]:
+        out.append("The report changed the file's data before solving. These changes are applied here too:")
+        out += [f"  - {c if isinstance(c, str) else json.dumps(c, ensure_ascii=False)}" for c in result["corrections"]]
+    if result["left_out"]:
+        out.append(left_out(result).strip())
+    out.append("Compare it with the document you were given, whose text could have been edited.")
+    rows = [[a["part"], s["supplier"], units(s["qty"]), price(s["unit_cost"])]
+            for a in result["allocations"] for s in a["suppliers"]]
+    return "\n".join([*out, "", _table(rows, ["part", "supplier", "qty", "unit"])])
+
+
 def _render_trace(trace: dict) -> str:
     from .report import summarize_trace
 
@@ -407,7 +432,14 @@ def cmd_solve(args: argparse.Namespace) -> int:
         _show(args, {"status": "over_budget" if over else "infeasible", "tco": None, "allocations": []},
               f"\nNo award costs {money(args.max_cost)} or less." if over else _NO_AWARD)
         return EXIT_NO_ANSWER
-    _show(args, award, _render_award(award, solver.award_grid))
+    if args.output:
+        from .report import award_csv
+
+        try:
+            write_whole(args.output, award_csv(award))
+        except OSError as exc:
+            raise DataError(f"could not write {args.output}: {exc}") from None
+    _show(args, award, _render_award(award, solver.award_grid) + (f"\n\nwrote {args.output}" if args.output else ""))
     return EXIT_OK
 
 
@@ -518,22 +550,34 @@ def cmd_report(args: argparse.Namespace) -> int:
     wanted = _scenarios(args) if (args.scenario or args.scenarios_file) else None
     payload = report.build(
         _load(args), args.file, scenarios=wanted, include_trace=not args.no_trace,
-        sensitivity_step=args.step, command=_command_line(),
+        sensitivity_step=args.step, command=_command_line(args.file, args.output, args.scenarios_file),
     )
     document = json.dumps(payload, indent=2, ensure_ascii=False) if args.json else report.render_html(payload)
     if args.output in (None, "-"):
         _out(document)
     else:
         try:
-            Path(args.output).write_text(document, encoding="utf-8")
+            write_whole(args.output, document)
         except OSError as exc:
             raise DataError(f"could not write {args.output}: {exc}") from None
         _out(f"wrote {args.output}")
     return EXIT_OK if payload["tco"] is not None else EXIT_NO_ANSWER
 
 
-def _command_line() -> str:
-    return " ".join(["p2clpfd", *(shlex.quote(arg) for arg in sys.argv[1:])])
+def _command_line(*paths: Optional[str]) -> str:
+    """What was typed, with each path cut to its name: folders can name people and projects."""
+    words = sys.argv[1:]
+    for path in filter(None, paths):
+        words = [w[: -len(path)] + os.path.basename(path) if w.endswith(path) else w for w in words]
+    return " ".join(["p2clpfd", *map(shlex.quote, words)])
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    from .audit import verify
+
+    result = verify(args.report, args.file, solve=not args.no_solve, time_limit=args.time_limit)
+    _show(args, result, _render_verify(result))
+    return EXIT_OK if result["status"] == "ok" else EXIT_NO_ANSWER
 
 
 def cmd_sample(args: argparse.Namespace) -> int:
@@ -611,8 +655,9 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--scenarios-file", metavar="FILE", help="JSON list of {name, changes}")
 
     with_step(command("advise", cmd_advise, "the award, and what to do about it"))
-    command("solve", cmd_solve, "the cheapest award that follows the rules").add_argument(
-        "--max-cost", type=float, metavar="MONEY", help="refuse any award above this")
+    p = command("solve", cmd_solve, "the cheapest award that follows the rules")
+    p.add_argument("--max-cost", type=float, metavar="MONEY", help="refuse any award above this")
+    p.add_argument("-o", "--output", metavar="FILE", help="also save the award as CSV")
 
     p = command("why", cmd_why, "why a supplier won or lost a part, and what more would cost")
     p.add_argument("supplier")
@@ -644,6 +689,16 @@ def build_parser() -> argparse.ArgumentParser:
     with_step(p)
     with_scenarios(p)
 
+    p = sub.add_parser("verify", help="check a saved report against its quote file",
+                       description="Check a saved report against its quote file: same file, every rule kept, the total "
+                                   "adds up, and nothing cheaper exists.")
+    p.add_argument("report", help="an award made with p2clpfd report, .html or .json")
+    p.add_argument("file", help="the quote file it was made from")
+    p.add_argument("--no-solve", action="store_true", help="do not solve again; SWI-Prolog is then not needed")
+    p.add_argument("--time-limit", type=float, default=DEFAULT_TIME_LIMIT, metavar="SEC",
+                   help="seconds to spend solving again (default: %(default)g)")
+    p.add_argument("--json", action="store_true", help="print JSON")
+    p.set_defaults(func=cmd_verify)
     p = sub.add_parser("sample", help="write an example file to start from")
     p.add_argument("output", nargs="?", default="quotes.csv")
     p.set_defaults(func=cmd_sample)
@@ -677,16 +732,17 @@ def main(argv: Optional[list[str]] = None) -> int:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         return EXIT_OK
     except SolveTimeout as exc:
-        sys.stderr.write(f"error: {exc}\n")
+        sys.stderr.write(f"error: {printable(str(exc))}\n")
         return EXIT_TIMEOUT
     except (DataError, FileNotFoundError, SwiPrologNotFound) as exc:
-        sys.stderr.write(f"error: {exc}\n")
+        sys.stderr.write(f"error: {printable(str(exc))}\n")
         return EXIT_BAD_INPUT
     except EngineError as exc:
         sys.stderr.write(
-            f"error: {exc}\n"
-            "This is a bug in P2CLPFD, not in your data. Please report it with the command you ran:\n"
+            f"error: {printable(str(exc))}\n"
+            "This is a bug in P2CLPFD, not in your data. Please report it with the kind of rules you used:\n"
             "https://github.com/ahmed-khalil-hafsi/P2CLPFD/issues\n"
+            "Issues are public, and the message above can contain names and prices. Take those out first.\n"
         )
         return EXIT_BAD_INPUT
 

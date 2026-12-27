@@ -9,6 +9,10 @@ A change names who it applies to and sets columns, exactly as a row would:
     {"supplier": "TI", "exclude": true}
 
     {"supplier": "TI Inc", "rename": "TI"}
+    {"where": {"Description": "Valve body"}, "min_suppliers": 2}
+
+``part`` can be a list, and ``where`` picks the parts whose row says so in
+any other column of the file.
 
 A rule on suppliers with no supplier named applies to all of them:
 ``{"global_share_cap": 40}``. ``None`` (or "none") lifts a rule. "+10%" moves the current value; on a column
@@ -28,6 +32,7 @@ from typing import Any, Optional, Union
 
 from .errors import DataError
 from .model import COLUMNS, Event, canonical, closest, parse
+from .safety import clean_name
 
 _RELATIVE = re.compile(r"[+-]\s*\d+(\.\d+)?\s*%")
 _WHO = ("supplier", "part")
@@ -54,6 +59,8 @@ def apply(event: Event, changes: Any) -> Event:
                 raise DataError(f"{one!r} is not a change. Example: {_EXAMPLE}")
             if _is_legacy(one):
                 _apply_legacy(result, one)
+            elif "where" in one or isinstance(one.get("part"), list):
+                _apply_to_group(result, one)
             else:
                 _apply_one(result, one)
     return result
@@ -92,6 +99,43 @@ def parse_text(text: str) -> list[dict]:
     return changes
 
 
+def _apply_to_group(event: Event, change: dict) -> None:
+    """One change on several parts: a list of names, or everything the file describes a certain way."""
+    rest = {k: v for k, v in change.items() if k not in ("where", "part")}
+    parts = change.get("part")
+    if "where" in change:
+        parts = [p for p in _matching(event, change["where"]) if parts is None or p in (
+            parts if isinstance(parts, list) else [parts])]
+    if not parts:
+        raise DataError(f"no part matches {change!r}")
+    supplier = _known(event, "supplier", rest.get("supplier"), rest)
+    if supplier and "unit_cost" not in rest and "price_breaks" not in rest:
+        # "No shafts from them" is about the shafts they quoted.
+        parts = [p for p in parts if event.quotes(supplier, _known(event, "part", p, {}))]
+        if not parts:
+            raise DataError(f"{supplier} has no quote on any of the parts in {change!r}")
+    for part in parts:
+        _apply_one(event, {**rest, "part": part})
+
+
+def _matching(event: Event, where: Any) -> list[str]:
+    if not isinstance(where, dict) or not where:
+        raise DataError(f'where must name a column and what it says, such as {{"Description": "Valve body"}}, not {where!r}')
+    found = set(event.parts)
+    for heading, wanted in where.items():
+        column = re.sub(r"[^a-z0-9]+", "_", str(heading).lower()).strip("_")
+        if column not in event.labels:
+            raise DataError(f"the file has no other column called {heading!r}.{closest(column, event.labels)}"
+                            + (f" It has: {', '.join(sorted(event.labels))}" if event.labels else ""))
+        said = event.labels[column]
+        words = {" ".join(str(w).split()).casefold() for w in (wanted if isinstance(wanted, list) else [wanted])}
+        hit = {p for p, text in said.items() if " ".join(text.split()).casefold() in words}
+        if not hit:
+            raise DataError(f"no part has {heading} {wanted!r}.{closest(str(wanted), set(said.values()))}")
+        found &= hit
+    return sorted(found)
+
+
 def _apply_one(event: Event, change: dict) -> None:
     fields: dict[str, Any] = {}
     exclude = False
@@ -110,8 +154,7 @@ def _apply_one(event: Event, change: dict) -> None:
     if exclude:
         if supplier is None and part is None:
             raise DataError("exclude needs a supplier or a part")
-        if (supplier and part) and not event.quotes(supplier, part):
-            raise DataError(f"{supplier} has no quote on {part}, so excluding it changes nothing")
+        # Both names are known, so a pair without a quote is already out.
         event.drop(supplier, part)
         return
     if not fields:
@@ -138,7 +181,10 @@ def parse_flag(value: Any) -> bool:
 def _known(event: Event, what: str, name: Any, fields: dict) -> Optional[str]:
     if name is None:
         return None
-    name = str(name)
+    try:
+        name = clean_name(str(name))
+    except ValueError as exc:
+        raise DataError(f"the {what} {str(name)[:80]!r} {exc}") from None
     names = event.suppliers if what == "supplier" else event.parts
     if name in names:
         return name
@@ -327,6 +373,10 @@ def _legacy_remove(event: Event, name: str, args: list[str], text: str) -> None:
         if name not in _LEGACY and name not in _BY_NAME and name != "rebate":
             _legacy_shape(name, args, text)  # raises, with a suggestion
         name_keys = [k for k in event.facts if k[0] == name or (name == "cost" and k[0] == "tier")]
+    try:
+        args = [a if a == "_" else clean_name(a) for a in args]
+    except ValueError as exc:
+        raise DataError(f"{text!r}: a name in it {exc}") from None
     for key in name_keys:
         values = [*key[1:]][: len(args)]
         if all(a == "_" or a == str(v) for a, v in zip(args, values)):

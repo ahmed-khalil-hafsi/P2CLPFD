@@ -1,6 +1,6 @@
 # Technical reference
 
-[Columns](#columns) · [Python API](#python-api) · [What-ifs](#what-ifs) · [How it is built](#how-it-is-built) ·
+[Columns](#columns) · [Python API](#python-api) · [What-ifs](#what-ifs) · [Checking an award later](#checking-an-award-later) · [How it is built](#how-it-is-built) ·
 [How the engine works](#how-the-engine-works) · [Tests](#tests)
 
 ## Columns
@@ -13,12 +13,12 @@ on all of them, but two different values are an error.
 |---|---|---|---|
 | part | names the quote | Part, item or lot being bought. | item, sku, part_number, part_no, item_number, item_no, material, material_number, lot, component |
 | supplier | names the quote | Supplier making the quote. | vendor, bidder, manufacturer, supplier_name, vendor_name |
-| demand | the part | Units of this part to buy. Repeat it on each of the part's rows, or fill it once. | quantity, qty, volume, annual_volume, annual_demand, eau |
+| demand | the part | Units of this part to buy. Repeat it on each of the part's rows, or fill it once. | quantity, qty, volume, annual_volume, annual_demand, annual_qty, annual_quantity, yearly_volume, yearly_qty, yearly_quantity, total_qty, total_quantity, required_qty, required_quantity, order_qty, order_quantity, forecast, eau |
 | unit_cost | this supplier on this part | Quoted unit price. Decimals are fine. | price, unit_price, cost, quote, bid, quoted_price, price_per_unit |
 | tier_from | this supplier on this part | This row's price applies from this many units. Use one row per price break. | price_break, break_qty, from_qty, tier_qty |
 | price_breaks | this supplier on this part | All price breaks in one cell: 1:4.20; 1000:3.90; 5000:3.60. | tiers, price_tiers, volume_breaks |
 | capacity | this supplier on this part | Most this supplier can deliver of this part. | max_qty, max_quantity, max_capacity, annual_capacity |
-| moq | this supplier on this part | Minimum order. The supplier gets nothing or at least this much. | min_order, minimum_order, min_order_qty, min_order_quantity, minimum_order_qty, minimum_order_quantity |
+| moq | this supplier on this part | Minimum order. The supplier gets nothing or at least this much. | min_order, minimum_order, min_order_qty, min_order_quantity, min_qty, minimum_order_qty, minimum_order_quantity |
 | share_min | this supplier on this part | Least % of the part this supplier must win. Above 0 it guarantees them a place. | min_share |
 | share_max | this supplier on this part | Most % of the part this supplier may win. | max_share |
 | fixed_cost | this supplier on this part | One-off charge if the supplier is awarded the part, such as tooling. | tooling, tooling_cost, nre, setup_cost, one_off_cost |
@@ -74,6 +74,7 @@ with Solver("quotes.csv", time_limit=60) as s:   # or Solver(rows), or s.load_te
 | `validate()`, `rules()` | Problems in the data, and the rules as they were read. |
 | `advise()`, `assess()` | The verdict and findings, and everything they are based on. |
 | `solve_multiperiod()` | A plan per period, with stock carried. |
+| `correct(changes)` | Fix the loaded data for every later question. Reports list the changes. |
 | `solve_trace()` | What each supplier could still win after each kind of rule. |
 | `set_award_grid(5)` | Award in 5% steps. |
 
@@ -96,15 +97,33 @@ supplier, or the supplier to change a rule of the part.
 | `{"supplier": "TI", "exclude": true}` | `supplier=TI exclude` | Leave a supplier out |
 | `{"supplier": "TI Inc", "rename": "TI"}` | `supplier='TI Inc' rename=TI` | Join two spellings of one supplier |
 | `{"global_share_cap": 40}` | `global_share_cap=40` | Set a supplier's rule for all of them |
+| `{"where": {"Description": "Shaft"}, "min_suppliers": 2}` | as JSON | Every part whose row says so in another column. `part` can be a list |
 | `{"part": "ABC", "supplier": "New", "unit_cost": 4}` | `part=ABC supplier=New unit_cost=4` | Add a quote |
 
 `+10%` on a column that is itself a percentage adds ten points. Separate typed changes with `;`. On the command line,
 name a scenario by putting `name:` in front. A change that names an unknown supplier, part or column is an error.
 
+## Checking an award later
+
+A report, as HTML or `--json`, carries a record: the SHA-256 of the quote file, the sheet, the versions, the settings and
+the award. `p2clpfd verify award.html quotes.csv` answers three questions, and exits with 1 if any answer is no.
+
+| Check | How |
+|---|---|
+| Same file? | The checksum. |
+| Every rule kept, total right? | `audit.py` applies the rules in plain Python that shares no code with the engine. |
+| Nothing cheaper? | The engine solves again. `--no-solve` skips it, and then SWI-Prolog is not needed. |
+
+A proven award has the same cost every time. One that stopped at the time limit can differ between computers, and the
+report says which it is. `verify` checks the record, not the sentences around it: compare the quantities it prints with
+the document you were given. It cannot tell who made a report. Sign the file if that matters.
+
 ## How it is built
 
 ```
 cli.py  mcp.py  report.py         what people and agents see
+audit.py                          a saved award, checked without the engine
+safety.py                         what is refused: names, sizes, paths
 judgment.py  text.py              from an award to advice, in words
 solver.py                         the Python API
 sheet.py  model.py  changes.py    files, columns, what-ifs  ->  exact facts
@@ -156,3 +175,6 @@ python benchmarks/benchmark.py --random 200    # against HiGHS, needs scipy
 
 `tests/test_optimality.py` solves random events by trying every award and checks the engine's answers, its winning
 quotes, the savings it claims for each rule and its fixes. The brute-force checker shares no code with the engine.
+
+`tests/test_audit.py` checks hundreds more awards with `audit.py`, and that a changed one is caught. `tests/test_safety.py`
+feeds the readers damaged and hostile files, and the MCP server requests it must refuse.

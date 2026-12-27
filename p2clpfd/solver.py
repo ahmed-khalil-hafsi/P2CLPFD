@@ -13,6 +13,8 @@ so calls can come in any order.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 from fractions import Fraction
 from typing import Any, Optional, Union
@@ -25,6 +27,8 @@ from .sheet import from_rows, from_text, read
 
 #: Seconds one question may take before it answers with its best so far.
 DEFAULT_TIME_LIMIT = 60.0
+#: A day. Longer is a typo.
+LONGEST_TIME_LIMIT = 86_400.0
 
 Changes = Union[list, dict, str, None]
 
@@ -52,6 +56,8 @@ class Solver:
         self._engine = Engine(swipl)
         self._event = Event()
         self._default_step: Optional[Fraction] = None
+        self.source = None
+        self.corrections = []
         if isinstance(data, list):
             self.load_rows(data)
         elif data is not None:
@@ -77,7 +83,14 @@ class Solver:
             FileNotFoundError: no such file.
             DataError: a cell cannot be read. Names the line and the reason.
         """
-        return self._take(event_from_table(read(path, sheet)))
+        before = _digest(path)
+        table = read(path, sheet)
+        # The checksum goes into reports, so it has to be of what was read.
+        if _digest(path) != before:
+            raise DataError(f"{path} changed while it was being read. Try again")
+        loaded = self._take(event_from_table(table))
+        self.source = {"path": os.path.abspath(path), "name": os.path.basename(path), "sheet": sheet, "sha256": before}
+        return loaded
 
     load_csv = load
 
@@ -91,7 +104,15 @@ class Solver:
 
     def _take(self, event: Event) -> dict:
         self._event = event
+        #: Which file the event came from, or None when it was not a file.
+        self.source: Optional[dict] = None
+        #: Changes made to the file's data after reading it.
+        self.corrections: list = []
         self._send()
+        return self._loaded()
+
+    def _loaded(self) -> dict:
+        event = self._event
         return {
             "status": "ok",
             "parts": len(event.parts),
@@ -100,12 +121,18 @@ class Solver:
             "notes": [n["message"] for n in event.notes],
         }
 
+    @property
+    def event(self) -> Event:
+        """The loaded event as facts. Treat it as read-only."""
+        return self._event
+
     def correct(self, changes: Changes) -> dict:
         """
         Fix the loaded data, or add rules to it, before asking anything.
 
         Takes the same changes as a what-if, but they become the event as it
         is: every later answer builds on them, and what-ifs compare with them.
+        Reports list what was changed.
 
         Returns:
             What was loaded, as the load methods do.
@@ -119,7 +146,15 @@ class Solver:
                 # Someone has acted on the file since. What it says still
                 # matters, but it is a thing to check and no longer an alarm.
                 event.notes[i] = {**note, "severity": "info"}
-        return self._take(event)
+        # A copy, in the form a report can hold: the caller may reuse theirs.
+        self.corrections += json.loads(json.dumps(changes if isinstance(changes, list) else [changes], default=str))
+        self._event = event
+        self._send()
+        return self._loaded()
+
+    def engine_version(self) -> str:
+        """The version of SWI-Prolog in use, such as "9.0.4"."""
+        return self._engine.version()
 
     def _send(self) -> None:
         rows = self._event.rows()
@@ -128,10 +163,20 @@ class Solver:
         self._engine.load(rows)
 
     def _ask(self, op: str, changes: Changes = None, time_limit: Optional[float] = None, **args: Any) -> dict:
+        event = self._event
         if changes:
-            args["patch"] = self._event.edits_to(_changes.apply(self._event, changes))
-        limit = self.time_limit if time_limit is None else time_limit
-        return self._engine.ask(op, limit, **{k: v for k, v in args.items() if v is not None})
+            event = _changes.apply(event, changes)
+            args["patch"] = self._event.edits_to(event)
+        # Nothing to buy costs nothing, and "0, proven" is no answer to give a buyer.
+        if op not in ("validate", "rules") and event.facts and not any(k[0] == "demand" for k in event.facts):
+            raise DataError("no part has a demand quantity, so there is nothing to buy. Fill in the demand column")
+        return self._engine.ask(op, self._limit(time_limit), **{k: v for k, v in args.items() if v is not None})
+
+    def _limit(self, time_limit: Optional[float]) -> float:
+        limit = float(self.time_limit if time_limit is None else time_limit)
+        if not 0 < limit <= LONGEST_TIME_LIMIT:
+            raise DataError(f"the time limit must be above 0 and at most {LONGEST_TIME_LIMIT:,.0f} seconds, not {limit:g}")
+        return limit
 
     def _named(self, supplier: Optional[str], part: Optional[str]) -> dict:
         """Check names before asking, so a typo is an error, not an empty answer."""
@@ -154,12 +199,14 @@ class Solver:
             None when the rules make an award impossible, else a dict:
             ``tco``; ``allocations`` per part; ``optimal``, True when no
             cheaper legal award exists; and when it is False, ``lower_bound``
-            and ``gap_pct``, the most that could still be saved.
+            and ``gap_pct``, the most that could still be saved. ``left_out``
+            is there when parts have quotes but no demand, and names them.
 
         Raises:
             SolveTimeout: time ran out before any legal award was found.
         """
-        return _award(self._ask("solve", changes, time_limit, max_cost=self._scaled(max_cost)))
+        award = _award(self._ask("solve", changes, time_limit, max_cost=self._scaled(max_cost)))
+        return _with_left_out(award, _changes.apply(self._event, changes) if changes else self._event)
 
     def _scaled(self, money: Optional[float]) -> Optional[Fraction]:
         """Money in the engine's unit, the smallest one the event uses."""
@@ -246,9 +293,8 @@ class Solver:
             edits = self._event.edits_to(after)
             if item["changes"] and not edits:
                 idle.add(item["name"])
-            batch.append({"name": item["name"], "patch": edits})
-        limit = self.time_limit if time_limit is None else time_limit
-        answers = self._engine.ask("scenarios", limit, scenarios=batch)["results"]
+            batch.append({"name": "", "patch": edits})  # answers come back in order
+        answers = self._engine.ask("scenarios", self._limit(time_limit), scenarios=batch)["results"]
 
         results = []
         for item, answer in zip(wanted, answers):
@@ -260,7 +306,7 @@ class Solver:
                 row["note"] = "These changes match what the event already says, so nothing moved."
             results.append(row)
         if keep_award and results[0]["status"] == "ok":
-            self._price_kept(results, events, limit)
+            self._price_kept(results, events, self._limit(time_limit))
         base = results[0]["tco"]
         deltas = [
             {"name": r["name"], "delta": _tidy(r["tco"] - base),
@@ -274,17 +320,16 @@ class Solver:
             (s["supplier"], a["part"]): s["qty"]
             for a in results[0]["allocations"] for s in a["suppliers"] if s["qty"]
         }
-        batch = []
+        batch, priced = [], []
         for row, event in zip(results[1:], events[1:]):
             row["kept_award_tco"] = None
             fixed = _held_to(event, held)
             if fixed is not None:
-                batch.append({"name": row["name"], "patch": self._event.edits_to(fixed)})
-        if not batch:
-            return
-        answers = {a["name"]: a for a in self._engine.ask("scenarios", limit, scenarios=batch)["results"]}
-        for row in results[1:]:
-            row["kept_award_tco"] = answers.get(row["name"], {}).get("tco")
+                batch.append({"name": "", "patch": self._event.edits_to(fixed)})
+                priced.append(row)
+        if batch:
+            for row, answer in zip(priced, self._engine.ask("scenarios", limit, scenarios=batch)["results"]):
+                row["kept_award_tco"] = answer.get("tco")
 
     # ── where the money is ──
 
@@ -361,8 +406,9 @@ class Solver:
         if key not in self._event.facts:
             return {}
         target = Fraction(str(winning_quote))
-        # One step of the finest price in the event, and at least a cent's hundredth.
-        ask = target - Fraction(1, max(self._event.money_scale(), 100))
+        # The highest price below it with no more decimals than the quotes have, and at least cents.
+        steps = max(self._event.money_scale(), 100)
+        ask = Fraction((target * steps).__ceil__() - 1, steps)
         if ask <= 0:
             return {}
         award = self.solve(changes={**who, "unit_cost": str(float(ask))})
@@ -370,7 +416,9 @@ class Solver:
                     for s in a["suppliers"] if s["supplier"] == who["supplier"]), 0)
         rivals = sorted(k[1] for k, v in self._event.facts.items()
                         if k[0] == "cost" and k[2] == key[2] and k[1] != key[1] and v == target)
-        out: dict = {"would_win_qty": won, "would_win_at": float(ask)}
+        out: dict = {"would_win_qty": won, "would_win_at": float(ask), "keep_private": (
+            f"This price is worked out from rival quotes. It is for the buyer: giving {who['supplier']} the figure is "
+            f"the buyer's decision.")}
         if rivals:
             out["same_as_quote_of"] = rivals
             out["keep_private"] = (f"The winning price is what {' and '.join(rivals)} quoted. Telling {who['supplier']} "
@@ -462,18 +510,37 @@ class Solver:
         priced = self._levers(sensitivity_step, None)
         answer = priced.pop("solution")
         timed_out = answer["status"] == "unknown"
-        solution = None if timed_out else _award(answer)
+        solution = None if timed_out else _with_left_out(_award(answer), self._event)
         facts = {
             "validation": validation,
             "solution": solution,
             "timed_out": timed_out,
             "sensitivity": priced if solution else None,
-            "targets": self.targets(time_limit=min(10.0, self.time_limit)) if solution else None,
+            "targets": self.targets(time_limit=min(5.0, self.time_limit)) if solution else None,
             "diagnosis": None if solution or timed_out else self.diagnose(),
             "disqualified": self.disqualified(),
             "rebates": self.rebates(),
         }
         return {**facts, "solve_seconds": answer["seconds"], "advice": advise(**facts)}
+
+
+def _digest(path: str) -> str:
+    """SHA-256 of a file, or "" for one that is missing, which read() reports better."""
+    if not os.path.isfile(path):
+        return ""
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _with_left_out(award: Optional[dict], event: Event) -> Optional[dict]:
+    """Name the parts an award does not cover, so that nobody takes it for the whole event."""
+    missing = event.without_demand()
+    if award is not None and missing:
+        award["left_out"] = missing
+    return award
 
 
 # ── answers ───────────────────────────────────────────────────────────────

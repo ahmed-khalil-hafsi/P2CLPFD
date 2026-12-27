@@ -20,6 +20,7 @@ from typing import Any, Callable, Optional
 from . import __version__
 from .errors import P2CLPFDError
 from .model import COLUMNS
+from .safety import allowed_path, clean_name, write_whole
 from .solver import DEFAULT_TIME_LIMIT, Solver
 from .text import fix, money, proof, share
 
@@ -79,21 +80,26 @@ _CHANGES = {
         '{"supplier": "TI", "unit_cost": "+10%"} moves every TI price; add "part" for one quote. '
         '{"supplier": "TI", "part": "ABC", "capacity": 500} sets a value and null lifts the rule. '
         '{"part": "ABC", "dual_source": false}. {"supplier": "TI", "exclude": true} drops a supplier. '
+        '{"global_share_cap": null} lifts the cap on every supplier. '
         'A supplier, part and unit_cost not in the data add a new quote.'
     ),
 }
 
 
-_CORRECTIONS = {
+_CORRECTIONS = {**_CHANGES, "description": "Fixes and extra rules, applied first. Same form everywhere: see get_advice."}
+_CORRECTIONS_IN_FULL = {
     **_CHANGES,
     "description": (
         "Fixes to the data and rules it leaves out, applied before the question is answered, so there is no need to "
-        "retype a file. Each names who it is about and sets columns: "
+        "retype a file. Pass the same list on every call about this event. Each names who it is about and sets columns: "
         '{"supplier": "Acme Inc.", "rename": "Acme"} joins two spellings. '
         '{"supplier": "TI", "part": "ABC", "unit_cost": 0.42} replaces a price. '
         '{"global_share_cap": 40} caps every supplier at 40% of units; name a supplier to cap one. '
         '{"part": "ABC", "min_suppliers": 2, "min_award_pct": 20} splits a part with at least 20% each. '
-        '{"max_lead_time": 45} applies to every part. Pass the same corrections on every call about this event.'
+        '{"where": {"Description": "Valve body"}, "min_suppliers": 2} does so for every part whose row says that in '
+        'another column of the file; part can also be a list. '
+        '{"supplier": "TI", "where": {"Description": "Shaft"}, "exclude": true} bars a supplier from a group. '
+        '{"supplier": "TI", "lead_time": 35} and {"max_lead_time": 45} apply to every part. null lifts a rule.'
     ),
 }
 
@@ -116,6 +122,7 @@ _STEP = {
     "description": "Loosen quantities by this many units and percentages by one point. Left out, quantities "
                    "move by a tenth and percentages by five points.",
 }
+_CHANGES_IN_SHORT = {**_CHANGES, "description": "What to change first, in the form compare_scenarios describes."}
 _SCENARIOS = {
     "type": "array", "minItems": 1,
     "items": {
@@ -139,7 +146,7 @@ TOOLS = [
         "is sound, where supply risk sits, which rule or quote is worth negotiating. Returns a verdict, ranked "
         "findings with ready-to-quote say_to_user sentences, and spend per supplier. If no award is possible, it "
         "says which rule to move and how far.",
-        _schema({}),
+        _schema({"corrections": _CORRECTIONS_IN_FULL}),
     ),
     _tool(
         "solve_allocation", "Cheapest award",
@@ -148,9 +155,10 @@ TOOLS = [
         "the user wants to know what to do.",
         _schema({
             "max_cost": {"type": "number", "description": "A budget. Reports over_budget if the cheapest award exceeds it."},
-            "changes": _CHANGES,
+            "changes": _CHANGES_IN_SHORT,
             "parts": {"type": "array", "items": {"type": "string"},
-                      "description": "Only list these parts. The whole event is still solved together."},
+                      "description": f"Only list these parts. The whole event is still solved together. Without it, the first "
+                                     f"{MOST_PARTS} are listed: use write_award for a complete list."},
         }),
     ),
     _tool(
@@ -226,6 +234,23 @@ TOOLS = [
         _schema({"parts": {"type": "array", "items": {"type": "string"}, "description": "Only these parts."}}),
     ),
     _tool(
+        "write_award", "Save the award as CSV",
+        "Writes the complete award to a .csv file, one line per part and supplier with quantity and cost. Use it for "
+        "any list of who gets what that has to be complete, instead of copying quantities out of a reply.",
+        {
+            "type": "object",
+            "properties": {
+                **_DATA, "corrections": _CORRECTIONS, "changes": _CHANGES_IN_SHORT,
+                "output_path": {"type": "string", "description": "Absolute path of the .csv file to write."},
+                "overwrite": {"type": "boolean", "description": "Replace an award written earlier. Default false."},
+                **_LIMITS,
+            },
+            "required": ["output_path"],
+            "additionalProperties": False,
+        },
+        readOnlyHint=False,
+    ),
+    _tool(
         "write_report", "Write the decision up",
         "Writes one self-contained HTML file with the verdict, award, negotiation agenda, what-ifs and reasoning, "
         "stamped with the source file's checksum. Use it when the answer has to be sent, kept or defended. Needs a "
@@ -269,7 +294,7 @@ def _load(args: dict) -> Solver:
         raise ToolError("give the data as exactly one of: file, rows, csv_text"
                         + (f" (got {' and '.join(given)})" if given else ""))
     if given[0] == "file":
-        _solver.load(os.path.expanduser(args["file"]))
+        _solver.load(allowed_path(args["file"]))
     elif given[0] == "rows":
         _solver.load_rows(args["rows"])
     else:
@@ -288,19 +313,30 @@ _NO_AWARD = {
 }
 
 
+def _cleaned(names: list) -> list:
+    """Names as they were loaded, so that one copied from the file is found."""
+    return [clean_name(str(n)) for n in names]
+
+
 def _brief(award: dict, parts: Optional[list] = None) -> dict:
     """An award that fits in a conversation, with the proof in words."""
     listed = award["allocations"]
     if parts:
+        parts = _cleaned(parts)
         listed = [a for a in listed if a["part"] in set(parts)]
         missing = set(parts) - {a["part"] for a in listed}
         if missing:
             raise ToolError(f"no such part: {', '.join(sorted(missing))}")
-    out = {**award, "allocations": listed[:MOST_PARTS], "proof": proof(award)}
-    if len(listed) > MOST_PARTS:
-        out["parts_not_listed"] = len(listed) - MOST_PARTS
-        out["next"] = "Pass parts to see particular ones, or write_report for all of them."
-    return out
+    if parts or len(listed) <= MOST_PARTS:
+        return {**award, "allocations": listed, "proof": proof(award)}
+    # First in the reply, so that nobody takes the list for all of it.
+    hidden = len(listed) - MOST_PARTS
+    return {"incomplete": f"Only {MOST_PARTS} of {len(listed)} parts are listed, so {hidden} are missing here. "
+                          f"write_award saves all of them, and parts shows particular ones.",
+            "parts_not_listed": hidden, **award, "allocations": listed[:MOST_PARTS], "proof": proof(award)}
+
+
+_SAID = ("unread_text", "unread_sheet", "remarks", "price_basis")
 
 
 def _get_advice(args: dict) -> dict:
@@ -308,6 +344,11 @@ def _get_advice(args: dict) -> dict:
 
     full = _load(args).assess()
     out = dict(full["advice"])
+    # Settled or not, what people wrote in the file belongs in the answer.
+    said = [n["message"] if "text" not in n else f"{n['where']}: {n['text']}" for n in full["validation"]["issues"]
+            if n["kind"] in _SAID and n["severity"] == "info"]
+    if said:
+        out["notes_in_file"] = said
     for finding in out["findings"]:
         if len(json.dumps(finding["detail"])) > 2000:
             finding["detail"] = {"omitted": "too long to list here"}
@@ -418,22 +459,36 @@ def _solve_multiperiod(args: dict) -> dict:
 
 def _solve_trace(args: dict) -> dict:
     trace = _load(args).solve_trace()
-    wanted = set(args.get("parts") or trace["parts"][:MOST_PARTS])
+    wanted = set(_cleaned(args.get("parts") or []) or trace["parts"][:MOST_PARTS])
     for phase in trace["phases"]:
         phase["vars"] = [v for v in phase["vars"] if v["part"] in wanted]
     return trace
 
 
+def _write_award(args: dict) -> dict:
+    from .report import award_csv
+
+    path = allowed_path(args["output_path"], write=True, kinds=(".csv",))
+    if os.path.exists(path) and not args.get("overwrite"):
+        raise ToolError(f"{path} already exists. Choose another name, or pass overwrite if the user agrees.")
+    award = _load(args).solve(changes=args.get("changes"))
+    if award is None:
+        return dict(_NO_AWARD)
+    write_whole(path, award_csv(award))
+    return {"status": "ok", "written_to": path, "tco": award["tco"], "optimal": award["optimal"], "proof": proof(award),
+            "parts": len(award["allocations"]), "lines": sum(len(a["suppliers"]) for a in award["allocations"]),
+            "suppliers": _shares(award)}
+
+
 def _write_report(args: dict) -> dict:
     from . import report
 
-    path = os.path.expanduser(args["output_path"])
+    path = allowed_path(args["output_path"], write=True)
     if os.path.exists(path) and not args.get("overwrite"):
         raise ToolError(f"{path} already exists. Choose another name, or pass overwrite if the user agrees.")
     scenarios = [{"name": "as it is", "changes": []}, *args["scenarios"]] if args.get("scenarios") else None
     payload = report.build(_load(args), args["file"], scenarios=scenarios)
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(report.render_html(payload))
+    write_whole(path, report.render_html(payload))
     return {
         "status": "ok", "written_to": path, "tco": payload["tco"], "verdict": payload["verdict"],
         "source_sha256": payload["source"]["sha256"],
@@ -453,6 +508,7 @@ _HANDLERS: dict[str, Callable[[dict], dict]] = {
     "read_rules": lambda args: _load(args).rules(),
     "solve_multiperiod": _solve_multiperiod,
     "solve_trace": _solve_trace,
+    "write_award": _write_award,
     "write_report": _write_report,
 }
 
@@ -595,13 +651,13 @@ def serve() -> None:
     """Answer requests on stdin until it closes."""
     for stream in (sys.stdin, sys.stdout):
         if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8", newline="\n")
+            stream.reconfigure(encoding="utf-8", errors="replace", newline="\n")
     for line in sys.stdin:
         if not line.strip():
             continue
         try:
             message = json.loads(line)
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
             answer: Optional[dict] = _reply(None, error={"code": -32700, "message": f"Parse error: {exc}"})
         else:
             answer = handle(message)

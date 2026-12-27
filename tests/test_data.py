@@ -100,6 +100,20 @@ class TestReading(SolverCase):
         self.tco("Item No,Annual Qty,A Corp,B Corp,Remarks\np,5,4,5,B is per 100 pcs\n")
         self.assertIn("Line 2 (p) has", self.issue("price_basis"))
 
+    def test_a_rule_for_every_part_of_a_kind(self):
+        text = (f"{HEAD},Description\na,x,10,4,Valve body\na,y,10,5,valve  body\nb,x,10,4,Shaft\nb,y,10,5,Shaft\n"
+                "c,y,10,5,Shaft\n")
+        self.tco(text)
+        self.solver.correct([{"where": {"description": "Valve Body"}, "min_suppliers": 2, "min_award_pct": 30},
+                             {"supplier": "x", "where": {"Description": "Shaft"}, "exclude": True}])
+        self.assertEqual(self.solver.solve()["tco"], 7 * 4 + 3 * 5 + 50 + 50)
+        self.assertEqual(self.solver.solve(changes={"part": ["b", "c"], "demand": 20})["tco"], 43 + 200)
+        for change, said in (({"where": {"Descripton": "Shaft"}, "exclude": True}, "Did you mean description"),
+                             ({"where": {"Description": "Shafts"}, "exclude": True}, "Did you mean Shaft"),
+                             ({"where": "Shaft", "exclude": True}, "where must name")):
+            with self.subTest(change=change), self.assertRaisesRegex(DataError, said):
+                self.solver.correct(change)
+
     def test_corrections_become_the_event(self):
         self.tco(f"{HEAD}\na,TI,5,4\nb,TI Inc,5,4\nb,CNS,5,6\na,CNS,5,6\n")
         self.solver.correct([{"supplier": "TI Inc", "rename": "TI"}, {"global_share_cap": 60}])

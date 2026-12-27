@@ -19,6 +19,7 @@ from fractions import Fraction
 from typing import Any, NamedTuple, Optional
 
 from .errors import DataError
+from .safety import clean_name
 from .sheet import Table
 
 PPM = 10_000  # one percent, in parts per million
@@ -152,9 +153,9 @@ def parse(column: str, text: str, decimal_comma: bool = False) -> Any:
     """One cell as a value. Raises ValueError with a reason a buyer can act on."""
     kind = COLUMNS[column].kind
     if kind == "name":
-        return text
+        return clean_name(text)
     if kind == "names":
-        return tuple(dict.fromkeys(n.strip() for n in re.split(r"[;|]", text) if n.strip()))
+        return tuple(dict.fromkeys(clean_name(n) for n in re.split(r"[;|]", text) if n.strip()))
     if kind == "flag":
         if text.lower() in _TRUE:
             return True
@@ -233,6 +234,8 @@ class Event:
         self.facts: dict[tuple, Any] = {}
         #: Things worth telling the user that do not stop the load.
         self.notes: list[dict] = []
+        #: What else the file says about a part: {"description": {part: "Valve body"}}.
+        self.labels: dict[str, dict[str, str]] = {}
 
     # ── reading ──
 
@@ -251,9 +254,13 @@ class Event:
             if k[0] in ("cost", "tier") and supplier in (None, k[1]) and part in (None, k[2])
         })
 
+    def without_demand(self) -> list[str]:
+        """Parts someone quoted on that nobody says how many to buy of."""
+        return sorted({p for _, p in self.quotes()} - {k[1] for k in self.facts if k[0] == "demand"})
+
     def copy(self) -> "Event":
         twin = Event()
-        twin.facts, twin.notes = dict(self.facts), list(self.notes)
+        twin.facts, twin.notes, twin.labels = dict(self.facts), list(self.notes), self.labels
         return twin
 
     # ── the engine's view ──
@@ -420,7 +427,7 @@ def event_from_table(table: Table) -> Event:
                 row[column] = parse(column, text, table.decimal_comma)
             except ValueError as exc:
                 who = "/".join(cells.get(h, "?") for h, c in names.items() if c in ("supplier", "part"))
-                fail(line, f"{column} for {who} is {text!r}, which {exc}.")
+                fail(line, f"{column} for {who[:200]} is {text[:80]!r}, which {exc}.")
         part, supplier = row.pop("part", None), row.pop("supplier", None)
         if part and not supplier and (not row or _TOTAL.match(part)):
             event.note(f"{word.capitalize()} {line} ({part!r}) names no supplier, so it was read as a total or a "
@@ -428,6 +435,9 @@ def event_from_table(table: Table) -> Event:
             continue
         if not part or not supplier:
             fail(line, f"the {'part' if not part else 'supplier'} is missing.")
+        for heading, text in cells.items():
+            if heading not in names and text.strip():
+                event.labels.setdefault(_key(heading), {}).setdefault(part, text.strip())
         _check_row(row, lambda message, line=line: fail(line, message))
 
         if "region" not in row and ("fx_rate" in row or "logistics_cost" in row):
@@ -742,12 +752,12 @@ _LEGAL_FORM = {"ag", "as", "ab", "bv", "co", "corp", "gmbh", "inc", "kg", "limit
                "plc", "pte", "sa", "sarl", "sas", "se", "spa", "sro", "srl"}
 
 
-def _plain_name(name: str, *, legal: bool) -> str:
-    """A name without case, accents, punctuation and, for a company, its legal form."""
+def _plain_name(name: str) -> str:
+    """A company's name without case, accents, punctuation and legal form."""
     text = unicodedata.normalize("NFKD", name.casefold().replace("ß", "ss"))
     text = "".join(c for c in text if not unicodedata.combining(c))
     words = re.findall(r"\w+", re.sub(r"(?<=\b\w)\.(?=\s?\w\b)|\.", "", text))
-    if legal and len(words) > 1:
+    if len(words) > 1:
         words = [w for w in words if w not in _LEGAL_FORM] or words
     return "".join(words)
 
@@ -765,10 +775,12 @@ def doubts(event: Event) -> list[dict]:
     quoted: dict[str, set[str]] = {}
     for supplier, part in event.quotes():
         quoted.setdefault(supplier, set()).add(part)
+    # Punctuation can tell two part numbers apart, but hardly ever two companies.
     for what, names in (("supplier", sorted(quoted)), ("part", event.parts)):
         groups: dict[str, list[str]] = {}
         for name in names:
-            groups.setdefault(_plain_name(name, legal=what == "supplier"), []).append(name)
+            groups.setdefault(_plain_name(name) if what == "supplier" else "".join(name.casefold().split()),
+                              []).append(name)
         for same in groups.values():
             if len(same) > 1:
                 doubt("same_name", f"{' and '.join(same)} look like one {what} under {len(same)} names, and were "

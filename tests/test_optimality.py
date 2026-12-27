@@ -430,6 +430,30 @@ class TestAgainstBruteForce(unittest.TestCase):
                     checked += 1
         self.assertGreater(checked, 20)
 
+    def test_every_quote_that_could_win_gets_a_winning_price(self):
+        """Limits on spend move with the price, which once made some quotes vanish from the list."""
+        checked = 0
+        for seed in range(CASES // 2):
+            rows = random_event(random.Random(seed))
+            self.solver.load_rows(rows)
+            today = self.solver.solve()
+            if today is None:
+                continue
+            won = {(s["supplier"], a["part"]) for a in today["allocations"] for s in a["suppliers"] if s["qty"]}
+            report = self.solver.targets(limit=100)
+            self.assertEqual(report["not_priced"], 0)
+            priced = {(t["supplier"], t["part"]) for t in report["targets"] if t["winning_quote"] > 0}
+            for r in rows:
+                who = {k: r[k] for k in ("supplier", "part")}
+                if (r["supplier"], r["part"]) in won | priced or "price_breaks" in r:
+                    continue
+                with self.subTest(seed=seed, **who):
+                    # Even a gift changes nothing.
+                    gift = self.solver.solve(changes={**who, "unit_cost": 0})
+                    self.assertGreaterEqual(gift["tco"] if gift else today["tco"], today["tco"] - 1e-6)
+                    checked += 1
+        self.assertGreater(checked, 20)
+
 
 if __name__ == "__main__":
     unittest.main()

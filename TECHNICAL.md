@@ -192,7 +192,9 @@ search splits on the rest. Good awards come from moving one supplier at a time t
 **Bundles.** The parts that share bundles are solved together, branching on whether each bundle is taken.
 
 **Questions about an award.** A winning quote is found by asking what discount makes the cheapest award that uses the
-supplier break even, and repeating at that discount until nothing cheaper appears. A rule's cost comes from loosening it
+supplier break even, and repeating at that discount until nothing cheaper appears. Limits on shares of
+spend move with the price, so there the search closes in on the nearest price at which the award keeps them. One hard
+quote cannot use up the time of the others, and a price that is not proven in time says so. A rule's cost comes from loosening it
 and solving again. A fix comes from removing one rule, then searching for the least it has to move.
 
 `solve` stops at a proven gap of one millionth of the total, or at the time limit. It says `optimal` only when the gap

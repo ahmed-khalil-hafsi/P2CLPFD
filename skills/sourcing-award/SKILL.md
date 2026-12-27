@@ -33,6 +33,11 @@ remembered between calls.
 | The rule in words | The correction |
 |---|---|
 | Nobody above 40% of volume | `{"global_share_cap": 40}` |
+| Nobody above 35% of spend | `{"spend_share_cap": 35}` |
+| At least 30% of spend with local suppliers | `{"supplier": "Acme", "group": "local"}` for each of them, then `{"group": "local", "group_share_min": 30}` |
+| At most four suppliers in all | `{"max_total_suppliers": 4}` |
+| Acme gives 2% back from 100,000 of spend, 4% from 250,000 | `{"supplier": "Acme", "spend_rebates": "100000:2; 250000:4"}`, or `volume_rebates` if it counts units |
+| Acme sells A and B together at 9 and 14 | `{"supplier": "Acme", "part": "A", "bundle": "A+B", "unit_cost": 9}` and the same for B |
 | Two suppliers on the valve, each at least 20% | `{"part": "valve", "min_suppliers": 2, "min_award_pct": 20}` |
 | Exactly two | add `"max_suppliers": 2` |
 | Keep Acme on the valve with at least 30% | `{"supplier": "Acme", "part": "valve", "share_min": 30}` |
@@ -45,8 +50,13 @@ remembered between calls.
 - `where` picks every part whose row says that in another column of the file. `part` can also be a list.
 - `share_min` promises a named supplier a place. "The smaller one gets at least 20%" names nobody, so it is
   `min_award_pct`.
-- `global_share_cap` is a share of units. Resource `p2clpfd://columns` lists every rule there is. If the user's rule is
-  not among them, say so. Do not swap in one that sounds similar: a cap on units can push a supplier's spend up.
+- `global_share_cap` counts units and `spend_share_cap` counts money, and they give different awards. If the user says
+  only "40% of the business", ask which, or price both.
+- Bundle prices hold only if the supplier wins every part in the bundle. "3% off the pumps if we also win the valves" is
+  a bundle of pumps at the lower price and valves at the normal one. Put in every part it depends on. The supplier's
+  normal prices stay in the event beside it.
+- Resource `p2clpfd://columns` lists every rule there is. If the user's rule is not among them, say so. Do not swap in
+  one that sounds similar.
 - Do not invent a missing value. An empty cell means no limit, so name the ones that matter to the winner.
 
 Then call `get_advice` again with the corrections. Show the user the rules you applied, in one short list.
@@ -63,12 +73,24 @@ false, say how far from proven it is. Then follow the question:
 | What should we ask the others for? | `price_targets` |
 | What does this rule cost us? | `compare_scenarios`, with the rule set to null |
 | Which of our rules cost money? | `analyze_sensitivity` |
+| Is this package or rebate worth taking? | `compare_scenarios`, with `{"supplier": "X", "bundle": "...", "exclude": true}` or the rebate set to null |
 | X raised prices. What if demand or a rule changes? | `compare_scenarios` |
 | Can we also do Y? It says no award is possible | `diagnose`, with Y in `corrections` |
 | Can I send this to someone? | `write_report` |
 
 For a price increase, give both numbers: `kept_award_tco` is the cost of doing nothing and `tco` the cost of
 re-awarding. `moved` shows which parts change hands. Say first if the file shows the old price is still valid.
+
+Rules overlap. Lifting one can save little because another still holds the award in place, so when you price two or more
+rules, also price lifting them together.
+
+For a package or rebate:
+
+- `{"supplier": "X", "bundle": "...", "exclude": true}` shows what the package saves. If the answer is 0, the package is
+  not used. To see what taking it would cost, set `share_min` to 100 for X on every part in it.
+- `{"supplier": "X", "bundle": "...", "unit_cost": "-5%"}` moves all its prices.
+- For one level of a rebate, compare with the levels below it: `"spend_rebates": "150000:2"`. Read `rebates` in the
+  reply first: the supplier may already be above the level, and then more volume earns nothing extra.
 
 ## 4. Watch for
 
@@ -77,8 +99,9 @@ re-awarding. `moved` shows which parts change hands. Say first if the file shows
 - `notes_in_file` repeats what people wrote around the table: how long prices are valid, a drawing revision, a failed
   audit. Tell the user what bears on the award.
 - A token second source. "At least two suppliers" is met by one unit to the second. If advice flags it, suggest
-  `min_award_pct` and price it with `compare_scenarios`.
+  `min_award_pct` and price it with `compare_scenarios`. It can cost next to nothing.
 - A winning price is where a supplier starts to win with everything else unchanged. `would_win_qty` says how much.
+  With `exact` false, they win at that price and perhaps at a higher one. A quote that was not priced is not hopeless.
 - When `diagnose` says parts are blocked, each one needs a fix. Price two routes: one of `fixes_for_all`, and exceptions
   for only the blocked parts. Either can be cheaper. If the reply has `across_parts_too`, the exceptions also need one of
   the changes listed there. Add a route to `corrections` and call `get_advice` for its total.

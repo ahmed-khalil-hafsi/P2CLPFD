@@ -176,12 +176,14 @@ def _render_targets(report: dict) -> str:
     out = [_heading("What each losing quote would have to become")]
     rows = [
         [t["supplier"], t["part"], price(t["quoted_price"]),
-         price(t["winning_quote"]) if t["winning_quote"] > 0 else "no price wins", percent(t["gap_pct"])]
+         price(t["winning_quote"]) + ("" if t["exact"] else " or more") if t["winning_quote"] > 0 else "no price wins",
+         percent(t["gap_pct"])]
         for t in report["targets"]
     ]
     out.append(_table(rows, ["supplier", "part", "quoted", "wins below", "gap"]))
     if report["not_priced"]:
-        out.append(f"\n{report['not_priced']} more quotes were not priced in the time allowed.")
+        out.append(f"\n{report['not_priced']} more quotes were not priced in the time allowed. Name a supplier or part "
+                   f"to price those first.")
     return "\n".join(out)
 
 
@@ -207,6 +209,10 @@ def _render_why(answer: dict, supplier: str, part: str) -> str:
                          f"they would start to win.")
         else:
             lines.append(f"They quoted {price(answer['quoted_price'])}, and no price above zero would win.")
+        if not answer.get("exact", True) and answer["winning_quote"] > 0:
+            lines.append("Time ran out, so a somewhat higher price may win too.")
+    elif answer.get("undecided"):
+        lines.append("The price that would win was not found in the time allowed.")
     asked = answer.get("asked")
     if answer.get("impossible"):
         lines.append(f"Giving them {units(asked)} would break another rule.")

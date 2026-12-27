@@ -159,6 +159,13 @@ class TestTools(unittest.TestCase):
         # With a looser cap from the start, an exception for q is all it takes.
         self.assertNotIn("across_parts_too", answer("diagnose", rows=rows, corrections=done[:2]))
 
+    def test_a_saved_award_says_what_comes_back_as_rebate(self):
+        rows = [{"part": "p", "supplier": "a", "demand": 10, "unit_cost": 5, "spend_rebates": "40:10"}]
+        with tempfile.TemporaryDirectory() as folder:
+            reply = answer("write_award", rows=rows, output_path=os.path.join(folder, "award.csv"))
+        self.assertEqual(reply["tco"], 45)
+        self.assertIn("add up to 50. Rebates of 5 ", reply["before_rebates"])
+
     def test_the_rest_answer(self):
         self.assertEqual(answer("validate_data", file=TINY)["status"], "ok")
         self.assertEqual(len(answer("read_rules", file=SAMPLE)["parts"]), 2)

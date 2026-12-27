@@ -356,6 +356,8 @@ def _get_advice(args: dict) -> dict:
     if full["solution"]:
         summary = _award_summary(full["solution"])
         out.update(status="ok", proof=proof(full["solution"]), spend_by_supplier=summary["suppliers"][:MOST_PARTS])
+        if full["solution"].get("rebates"):
+            out["rebates"] = full["solution"]["rebates"]  # why the spend adds up to more than the total
         if any(f["kind"] in ("data_suspect", "data_unfit") for f in out["findings"]):
             out["proof"] += " That holds for the data as it was read, so settle the data findings first."
     else:
@@ -391,7 +393,14 @@ def _explain_supplier(args: dict) -> dict:
 
 def _price_targets(args: dict) -> dict:
     report = _load(args).targets(args.get("supplier"), args.get("part"), limit=args.get("limit", 25))
-    return report if report["status"] == "ok" else dict(_NO_AWARD)
+    if report["status"] != "ok":
+        return dict(_NO_AWARD)
+    if report["not_priced"]:
+        report["next"] = (f"{report['not_priced']} quotes were not priced in the time allowed, so do not call this list "
+                          f"complete. Name the supplier or part that matters.")
+    if not all(t["exact"] for t in report["targets"]):
+        report["exact_false_means"] = "They win at winning_quote. Time ran out, so a somewhat higher price may win too."
+    return report
 
 
 def _analyze_sensitivity(args: dict) -> dict:
@@ -422,7 +431,7 @@ def _compare_scenarios(args: dict) -> dict:
         report["results"] = [_brief(r) if "allocations" in r else r for r in report["results"]]
     else:
         report["results"] = [
-            {k: v for k, v in r.items() if k not in ("allocations", "rebates", "seconds")} for r in report["results"]
+            {k: v for k, v in r.items() if k not in ("allocations", "seconds") and (k != "rebates" or v)} for r in report["results"]
         ]
     return report
 
@@ -501,7 +510,10 @@ def _write_award(args: dict) -> dict:
     if award is None:
         return dict(_NO_AWARD)
     write_whole(path, award_csv(award))
-    return {"status": "ok", "written_to": path, "tco": award["tco"], "optimal": award["optimal"], "proof": proof(award),
+    back = sum(r["saving"] for r in award.get("rebates", []))
+    said = {"before_rebates": f"The lines in the file add up to {money(award['tco'] + back)}. Rebates of {money(back)} come "
+                              f"off that. Tell the user, because the file does not show them."} if back else {}
+    return {**said, "status": "ok", "written_to": path, "tco": award["tco"], "optimal": award["optimal"], "proof": proof(award),
             "parts": len(award["allocations"]), "lines": sum(len(a["suppliers"]) for a in award["allocations"]),
             "suppliers": _shares(award)}
 

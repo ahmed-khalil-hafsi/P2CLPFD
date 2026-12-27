@@ -9,14 +9,17 @@ from __future__ import annotations
 import csv
 import io
 import json
+import lzma
 import re
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional
 from xml.etree import ElementTree
 
 from .errors import DataError
+from .safety import MOST_BYTES, MOST_COLUMNS
 
 
 @dataclass
@@ -42,9 +45,16 @@ def read(path: str, sheet: Optional[str] = None) -> Table:
     file = Path(path)
     if not file.is_file():
         raise FileNotFoundError(f"no such file: {path}")
+    if file.stat().st_size > MOST_BYTES:
+        raise DataError(f"{file.name} is larger than {MOST_BYTES >> 20} MB. Keep only the quotes in it.")
     kind = file.suffix.lower()
     if kind in (".xlsx", ".xlsm"):
-        return _read_xlsx(file, sheet)
+        try:
+            return _read_xlsx(file, sheet)
+        except DataError:
+            raise
+        except _UNREADABLE as exc:
+            raise DataError(f"{file.name} is not a readable Excel file ({exc})") from None
     if kind in (".xls", ".xlsb", ".ods", ".numbers"):
         raise DataError(f"{kind} files are not supported. Save it as .xlsx or .csv.")
     raw = file.read_bytes()
@@ -84,6 +94,8 @@ def from_json(text: str, source: str = "data") -> Table:
         data = json.loads(text)
     except json.JSONDecodeError as exc:
         raise DataError(f"{source} is not valid JSON: {exc}") from None
+    except RecursionError:
+        raise DataError(f"{source} is nested too deeply to be a list of quotes") from None
     if isinstance(data, dict) and isinstance(data.get("rows"), list):
         data = data["rows"]
     return from_rows(data, source)
@@ -164,15 +176,12 @@ _REL = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
 
 
 def _read_xlsx(file: Path, sheet: Optional[str]) -> Table:
-    try:
-        with zipfile.ZipFile(file) as book:
-            names = set(book.namelist())
-            target, title = _pick_sheet(book, sheet)
-            shared = _shared_strings(book) if "xl/sharedStrings.xml" in names else []
-            percent = _percent_styles(book) if "xl/styles.xml" in names else set()
-            root = ElementTree.fromstring(book.read(target))
-    except (zipfile.BadZipFile, KeyError, ElementTree.ParseError) as exc:
-        raise DataError(f"{file.name} is not a readable Excel file ({exc})") from None
+    with zipfile.ZipFile(file) as book:
+        names = set(book.namelist())
+        target, title = _pick_sheet(book, sheet)
+        shared = _shared_strings(book) if "xl/sharedStrings.xml" in names else []
+        percent = _percent_styles(book) if "xl/styles.xml" in names else set()
+        root = _xml(book, target)
 
     lines = []
     for row in root.iterfind(".//m:sheetData/m:row", _NS):
@@ -185,8 +194,31 @@ def _read_xlsx(file: Path, sheet: Optional[str]) -> Table:
     return _tabulate(lines, f"{file.name} [{title}]", "row", strict=False)
 
 
+#: What a damaged or encrypted workbook raises on the way in.
+_UNREADABLE = (zipfile.BadZipFile, zlib.error, lzma.LZMAError, EOFError, OSError, LookupError, ValueError, OverflowError,
+               NotImplementedError, RuntimeError, ElementTree.ParseError)
+
+
+def _xml(book: zipfile.ZipFile, name: str) -> ElementTree.Element:
+    """
+    One XML file inside the workbook.
+
+    A few kilobytes of zip can unpack to gigabytes, and an XML document type
+    can do the same again, so the size is counted while unpacking and a
+    document type, which no spreadsheet program writes, is refused.
+    """
+    with book.open(name) as member:
+        data = member.read(MOST_BYTES + 1)
+    if len(data) > MOST_BYTES:
+        raise DataError(f"{name} in this Excel file unpacks to more than {MOST_BYTES >> 20} MB. "
+                        f"Save only the quotes, or save it as .csv.")
+    if b"<!DOCTYPE" in data.replace(b"\0", b""):
+        raise DataError(f"{name} in this Excel file declares a document type, which no spreadsheet program writes")
+    return ElementTree.fromstring(data)
+
+
 def _pick_sheet(book: zipfile.ZipFile, wanted: Optional[str]) -> tuple[str, str]:
-    root = ElementTree.fromstring(book.read("xl/workbook.xml"))
+    root = _xml(book, "xl/workbook.xml")
     sheets = [
         (s.get("name", ""), s.get(_REL), s.get("state", "visible"))
         for s in root.iterfind(".//m:sheets/m:sheet", _NS)
@@ -199,7 +231,7 @@ def _pick_sheet(book: zipfile.ZipFile, wanted: Optional[str]) -> tuple[str, str]
                 f"no sheet called {wanted!r}. This file has: " + ", ".join(s[0] for s in sheets)
             )
     title, rel_id, _ = visible[0]
-    rels = ElementTree.fromstring(book.read("xl/_rels/workbook.xml.rels"))
+    rels = _xml(book, "xl/_rels/workbook.xml.rels")
     for rel in rels:
         if rel.get("Id") == rel_id:
             target = rel.get("Target", "")
@@ -208,7 +240,7 @@ def _pick_sheet(book: zipfile.ZipFile, wanted: Optional[str]) -> tuple[str, str]
 
 
 def _shared_strings(book: zipfile.ZipFile) -> list[str]:
-    root = ElementTree.fromstring(book.read("xl/sharedStrings.xml"))
+    root = _xml(book, "xl/sharedStrings.xml")
     return [
         "".join(t.text or "" for t in _text_runs(item))
         for item in root.iterfind("m:si", _NS)
@@ -223,7 +255,7 @@ def _text_runs(item: ElementTree.Element) -> Iterable[ElementTree.Element]:
 
 def _percent_styles(book: zipfile.ZipFile) -> set[int]:
     """Cell styles that show 0.3 as 30%. The file stores the 0.3."""
-    root = ElementTree.fromstring(book.read("xl/styles.xml"))
+    root = _xml(book, "xl/styles.xml")
     codes = {9, 10} | {
         int(f.get("numFmtId", -1))
         for f in root.iterfind(".//m:numFmts/m:numFmt", _NS)
@@ -242,6 +274,8 @@ def _column_index(ref: str, default: int) -> int:
     index = 0
     for letter in letters.group():
         index = index * 26 + ord(letter) - 64
+    if index > MOST_COLUMNS:
+        raise DataError(f"cell {ref[:20]} is past the last column Excel has")
     return index - 1
 
 

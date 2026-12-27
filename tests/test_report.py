@@ -56,7 +56,7 @@ def _payload(**overrides) -> dict:
 def _text(html: str) -> str:
     """Strip markup and styling so assertions read the document, not the file."""
     import html as _html
-    without_css = re.sub(r"<style>.*?</style>", " ", html, flags=re.S)
+    without_css = re.sub(r"<(style|pre)\b.*?</\1>", " ", html, flags=re.S)
     return _html.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", without_css)))
 
 
@@ -230,7 +230,8 @@ class TestRenderHTML(unittest.TestCase):
 
     def test_names_the_file_and_its_checksum(self):
         text = _text(report.render_html(_payload()))
-        self.assertIn("/tmp/quotes.csv", text)
+        self.assertIn("quotes.csv", text)
+        self.assertNotIn("/tmp/", report.render_html(_payload()), "folders can name people and projects")
         self.assertIn("abc123", text)
 
     def test_quotes_the_command_that_produced_it(self):

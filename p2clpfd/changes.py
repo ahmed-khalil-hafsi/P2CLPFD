@@ -25,6 +25,7 @@ from typing import Any, Optional, Union
 
 from .errors import DataError
 from .model import COLUMNS, Event, canonical, closest, parse
+from .safety import clean_name
 
 _RELATIVE = re.compile(r"[+-]\s*\d+(\.\d+)?\s*%")
 _WHO = ("supplier", "part")
@@ -122,7 +123,10 @@ def parse_flag(value: Any) -> bool:
 def _known(event: Event, what: str, name: Any, fields: dict) -> Optional[str]:
     if name is None:
         return None
-    name = str(name)
+    try:
+        name = clean_name(str(name))
+    except ValueError as exc:
+        raise DataError(f"the {what} {str(name)[:80]!r} {exc}") from None
     names = event.suppliers if what == "supplier" else event.parts
     if name in names:
         return name

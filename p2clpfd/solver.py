@@ -13,6 +13,7 @@ so calls can come in any order.
 
 from __future__ import annotations
 
+import hashlib
 import os
 from fractions import Fraction
 from typing import Any, Optional, Union
@@ -25,6 +26,8 @@ from .sheet import from_rows, from_text, read
 
 #: Seconds one question may take before it answers with its best so far.
 DEFAULT_TIME_LIMIT = 60.0
+#: A day. Longer is a typo.
+LONGEST_TIME_LIMIT = 86_400.0
 
 Changes = Union[list, dict, str, None]
 
@@ -52,6 +55,8 @@ class Solver:
         self._engine = Engine(swipl)
         self._event = Event()
         self._default_step: Optional[Fraction] = None
+        self.source = None
+        self.corrections = []
         if isinstance(data, list):
             self.load_rows(data)
         elif data is not None:
@@ -77,7 +82,14 @@ class Solver:
             FileNotFoundError: no such file.
             DataError: a cell cannot be read. Names the line and the reason.
         """
-        return self._take(event_from_table(read(path, sheet)))
+        before = _digest(path)
+        table = read(path, sheet)
+        # The checksum goes into reports, so it has to be of what was read.
+        if _digest(path) != before:
+            raise DataError(f"{path} changed while it was being read. Try again")
+        loaded = self._take(event_from_table(table))
+        self.source = {"path": os.path.abspath(path), "name": os.path.basename(path), "sheet": sheet, "sha256": before}
+        return loaded
 
     load_csv = load
 
@@ -91,6 +103,10 @@ class Solver:
 
     def _take(self, event: Event) -> dict:
         self._event = event
+        #: Which file the event came from, or None when it was not a file.
+        self.source: Optional[dict] = None
+        #: Changes made to the file's data after reading it.
+        self.corrections: list = []
         self._send()
         return {
             "status": "ok",
@@ -100,6 +116,21 @@ class Solver:
             "notes": [n["message"] for n in event.notes],
         }
 
+    @property
+    def event(self) -> Event:
+        """The loaded event as facts. Treat it as read-only."""
+        return self._event
+
+    def correct(self, changes: Changes) -> None:
+        """Fix the loaded data itself, for every later question. Reports list what was changed."""
+        self._event = _changes.apply(self._event, changes)
+        self.corrections += changes if isinstance(changes, list) else [changes]
+        self._send()
+
+    def engine_version(self) -> str:
+        """The version of SWI-Prolog in use, such as "9.0.4"."""
+        return self._engine.version()
+
     def _send(self) -> None:
         rows = self._event.rows()
         if self._default_step:
@@ -107,10 +138,20 @@ class Solver:
         self._engine.load(rows)
 
     def _ask(self, op: str, changes: Changes = None, time_limit: Optional[float] = None, **args: Any) -> dict:
+        event = self._event
         if changes:
-            args["patch"] = self._event.edits_to(_changes.apply(self._event, changes))
-        limit = self.time_limit if time_limit is None else time_limit
-        return self._engine.ask(op, limit, **{k: v for k, v in args.items() if v is not None})
+            event = _changes.apply(event, changes)
+            args["patch"] = self._event.edits_to(event)
+        # Nothing to buy costs nothing, and "0, proven" is no answer to give a buyer.
+        if op not in ("validate", "rules") and event.facts and not any(k[0] == "demand" for k in event.facts):
+            raise DataError("no part has a demand quantity, so there is nothing to buy. Fill in the demand column")
+        return self._engine.ask(op, self._limit(time_limit), **{k: v for k, v in args.items() if v is not None})
+
+    def _limit(self, time_limit: Optional[float]) -> float:
+        limit = float(self.time_limit if time_limit is None else time_limit)
+        if not 0 < limit <= LONGEST_TIME_LIMIT:
+            raise DataError(f"the time limit must be above 0 and at most {LONGEST_TIME_LIMIT:,.0f} seconds, not {limit:g}")
+        return limit
 
     def _named(self, supplier: Optional[str], part: Optional[str]) -> dict:
         """Check names before asking, so a typo is an error, not an empty answer."""
@@ -133,12 +174,23 @@ class Solver:
             None when the rules make an award impossible, else a dict:
             ``tco``; ``allocations`` per part; ``optimal``, True when no
             cheaper legal award exists; and when it is False, ``lower_bound``
-            and ``gap_pct``, the most that could still be saved.
+            and ``gap_pct``, the most that could still be saved. ``left_out``
+            is there when parts have quotes but no demand, and names them.
 
         Raises:
             SolveTimeout: time ran out before any legal award was found.
         """
-        return _award(self._ask("solve", changes, time_limit, max_cost=self._scaled(max_cost)))
+        award = _award(self._ask("solve", changes, time_limit, max_cost=self._scaled(max_cost)))
+        return self._with_left_out(award)
+
+    def _with_left_out(self, award: Optional[dict]) -> Optional[dict]:
+        """Name the parts an award does not cover, so that nobody takes it for the whole event."""
+        if award is not None:
+            missing = sorted({p for _, p in self._event.quotes()} - {k[1] for k in self._event.facts if k[0] == "demand"}
+                             - {a["part"] for a in award["allocations"]})
+            if missing:
+                award["left_out"] = missing
+        return award
 
     def _scaled(self, money: Optional[float]) -> Optional[Fraction]:
         """Money in the engine's unit, the smallest one the event uses."""
@@ -219,9 +271,8 @@ class Solver:
             edits = self._event.edits_to(after)
             if item["changes"] and not edits:
                 idle.add(item["name"])
-            batch.append({"name": item["name"], "patch": edits})
-        limit = self.time_limit if time_limit is None else time_limit
-        answers = self._engine.ask("scenarios", limit, scenarios=batch)["results"]
+            batch.append({"name": "", "patch": edits})  # answers come back in order
+        answers = self._engine.ask("scenarios", self._limit(time_limit), scenarios=batch)["results"]
 
         results = []
         for item, answer in zip(wanted, answers):
@@ -375,7 +426,7 @@ class Solver:
         priced = self._levers(sensitivity_step, None)
         answer = priced.pop("solution")
         timed_out = answer["status"] == "unknown"
-        solution = None if timed_out else _award(answer)
+        solution = None if timed_out else self._with_left_out(_award(answer))
         facts = {
             "validation": validation,
             "solution": solution,
@@ -387,6 +438,17 @@ class Solver:
             "rebates": self.rebates(),
         }
         return {**facts, "solve_seconds": answer["seconds"], "advice": advise(**facts)}
+
+
+def _digest(path: str) -> str:
+    """SHA-256 of a file, or "" for one that is missing, which read() reports better."""
+    if not os.path.isfile(path):
+        return ""
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 # ── answers ───────────────────────────────────────────────────────────────

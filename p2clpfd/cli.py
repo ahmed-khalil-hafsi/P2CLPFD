@@ -9,6 +9,7 @@ The command line.
     p2clpfd whatif quotes.csv "supplier=TI unit_cost=+10%"
     p2clpfd diagnose quotes.csv              no award possible: what would fix it?
     p2clpfd report quotes.csv -o award.html  the decision as a document
+    p2clpfd verify award.html quotes.csv     does a saved award still hold?
     p2clpfd mcp                              the same, for agents
 
 Everything takes --json, and - instead of a file reads CSV from stdin.
@@ -32,6 +33,7 @@ from typing import Any, Optional
 
 from . import __version__
 from .errors import DataError, EngineError, SolveTimeout, SwiPrologNotFound
+from .safety import printable, write_whole
 from .solver import DEFAULT_TIME_LIMIT, Solver
 from .text import fix, limit, listed, money, percent, price, proof, rule_name, units
 
@@ -83,6 +85,7 @@ def _signed(value: float) -> str:
 
 
 def _out(text: str) -> None:
+    text = printable(text)
     sys.stdout.write(text if text.endswith("\n") else text + "\n")
 
 
@@ -261,6 +264,20 @@ def _render_plan(plan: dict) -> str:
         names = [n.replace("_", " ") for n in plan["rules_not_applied"]]
         out.append(f"Planning over time does not apply these rules in your file: {listed(names, 9)}.")
     return "\n".join(out)
+
+
+_RESULTS = {"passed": "ok  ", "failed": "FAIL", "skipped": "  - "}
+
+
+def _render_verify(result: dict) -> str:
+    headline = "The award holds" if result["status"] == "ok" else "The award does NOT hold"
+    out = [_heading(headline)]
+    out += [f"  {_RESULTS[c['result']]}  {c['name']}: {c['message']}" for c in result["checks"]]
+    out.append(f"\nRecorded in the report: total cost {money(result['tco'])}, made {result['generated_at']} with "
+               f"P2CLPFD {result['version']}.\nCompare it with the document you were given, whose text could have been edited.")
+    rows = [[a["part"], s["supplier"], units(s["qty"]), price(s["unit_cost"])]
+            for a in result["allocations"] for s in a["suppliers"]]
+    return "\n".join([*out, "", _table(rows, ["part", "supplier", "qty", "unit"])])
 
 
 def _render_trace(trace: dict) -> str:
@@ -520,7 +537,7 @@ def cmd_report(args: argparse.Namespace) -> int:
         _out(document)
     else:
         try:
-            Path(args.output).write_text(document, encoding="utf-8")
+            write_whole(args.output, document)
         except OSError as exc:
             raise DataError(f"could not write {args.output}: {exc}") from None
         _out(f"wrote {args.output}")
@@ -528,7 +545,16 @@ def cmd_report(args: argparse.Namespace) -> int:
 
 
 def _command_line() -> str:
-    return " ".join(["p2clpfd", *(shlex.quote(arg) for arg in sys.argv[1:])])
+    """What was typed, with full paths cut to the name: folders can name people and projects."""
+    return " ".join(["p2clpfd", *(shlex.quote(os.path.basename(a) if os.path.isabs(a) else a) for a in sys.argv[1:])])
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    from .audit import verify
+
+    result = verify(args.report, args.file, solve=not args.no_solve, time_limit=args.time_limit)
+    _show(args, result, _render_verify(result))
+    return EXIT_OK if result["status"] == "ok" else EXIT_NO_ANSWER
 
 
 def cmd_sample(args: argparse.Namespace) -> int:
@@ -636,6 +662,16 @@ def build_parser() -> argparse.ArgumentParser:
     with_step(p)
     with_scenarios(p)
 
+    p = sub.add_parser("verify", help="check a saved report against its quote file",
+                       description="Check a saved report against its quote file: same file, every rule kept, the total "
+                                   "adds up, and nothing cheaper exists.")
+    p.add_argument("report", help="an award made with p2clpfd report, .html or .json")
+    p.add_argument("file", help="the quote file it was made from")
+    p.add_argument("--no-solve", action="store_true", help="do not solve again; SWI-Prolog is then not needed")
+    p.add_argument("--time-limit", type=float, default=DEFAULT_TIME_LIMIT, metavar="SEC",
+                   help="seconds to spend solving again (default: %(default)g)")
+    p.add_argument("--json", action="store_true", help="print JSON")
+    p.set_defaults(func=cmd_verify)
     p = sub.add_parser("sample", help="write an example file to start from")
     p.add_argument("output", nargs="?", default="quotes.csv")
     p.set_defaults(func=cmd_sample)
@@ -669,16 +705,17 @@ def main(argv: Optional[list[str]] = None) -> int:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         return EXIT_OK
     except SolveTimeout as exc:
-        sys.stderr.write(f"error: {exc}\n")
+        sys.stderr.write(f"error: {printable(str(exc))}\n")
         return EXIT_TIMEOUT
     except (DataError, FileNotFoundError, SwiPrologNotFound) as exc:
-        sys.stderr.write(f"error: {exc}\n")
+        sys.stderr.write(f"error: {printable(str(exc))}\n")
         return EXIT_BAD_INPUT
     except EngineError as exc:
         sys.stderr.write(
-            f"error: {exc}\n"
-            "This is a bug in P2CLPFD, not in your data. Please report it with the command you ran:\n"
+            f"error: {printable(str(exc))}\n"
+            "This is a bug in P2CLPFD, not in your data. Please report it with the kind of rules you used:\n"
             "https://github.com/ahmed-khalil-hafsi/P2CLPFD/issues\n"
+            "Issues are public, and the message above can contain names and prices. Take those out first.\n"
         )
         return EXIT_BAD_INPUT
 

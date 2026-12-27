@@ -76,6 +76,7 @@ false, say how far from proven it is. Then follow the question:
 | Is this package or rebate worth taking? | `compare_scenarios`, with `{"supplier": "X", "bundle": "...", "exclude": true}` or the rebate set to null |
 | X raised prices. What if demand or a rule changes? | `compare_scenarios` |
 | Can we also do Y? It says no award is possible | `diagnose`, with Y in `corrections` |
+| How close can we get to Y? Where would an exception pay? | `find_exceptions`, with Y in `corrections` and its column in `rules` |
 | Can I send this to someone? | `write_report` |
 
 For a price increase, give both numbers: `kept_award_tco` is the cost of doing nothing and `tco` the cost of
@@ -102,7 +103,11 @@ For a package or rebate:
   `min_award_pct` and price it with `compare_scenarios`. It can cost next to nothing.
 - A winning price is where a supplier starts to win with everything else unchanged. `would_win_qty` says how much.
   With `exact` false, they win at that price and perhaps at a higher one. A quote that was not priced is not hopeless.
-- When `diagnose` says parts are blocked, each one needs a fix. Price two routes: one of `fixes_for_all`, and exceptions
-  for only the blocked parts. Either can be cheaper. If the reply has `across_parts_too`, the exceptions also need one of
-  the changes listed there. Add a route to `corrections` and call `get_advice` for its total.
+- When a rule cannot hold everywhere, price two routes: moving the rule for everyone (`fixes_for_all` in `diagnose`), and
+  keeping it with a few exceptions (`find_exceptions`). Either can be cheaper. Show the fewest exceptions, and what more
+  of them save. If the reply of `diagnose` has `across_parts_too`, exceptions on the blocked parts alone are not enough.
+- An exception is one supplier's award on one part, so an item with two late suppliers counts twice. If the user counts
+  items, also price lifting the rule on just the parts of an option, with `compare_scenarios`. It can cost less. Name the
+  exceptions, because someone has to accept each.
+- An `incomplete` reply from `diagnose` lists fixes that work, but others may too.
 - Changing a rule is the user's decision. Price the options and let them choose.

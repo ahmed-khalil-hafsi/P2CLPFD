@@ -166,6 +166,35 @@ class TestTools(unittest.TestCase):
         self.assertEqual(reply["tco"], 45)
         self.assertIn("add up to 50. Rebates of 5 ", reply["before_rebates"])
 
+    def test_exceptions_are_listed_priced_and_can_be_saved(self):
+        rows = [{"part": p, "supplier": s, "demand": 10, "unit_cost": c, "lead_time": d} for p, s, c, d in (
+            ("p", "fast", 9, 10), ("p", "slow", 5, 60), ("q", "slow", 5, 60), ("r", "fast", 6, 10), ("r", "slow", 5, 60))]
+        asked = {"rows": rows, "corrections": [{"max_lead_time": 30}]}
+        report = answer("find_exceptions", **asked, rules=["max_lead_time"])
+        self.assertEqual(report["fewest_possible"], 1)
+        self.assertEqual([(o["exceptions"], o["tco"]) for o in report["options"]], [(1, 200), (2, 160), (3, 150)])
+        self.assertEqual(report["options"][0]["where"], ["q from slow, 10 units: lead time 60 days, limit 30 days"])
+        self.assertIn("with at most 1 exception.", report["options"][0]["proof"])
+        self.assertNotIn("allocations", report["options"][0])
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "award.csv")
+            saved = answer("write_award", **asked, exceptions={"rules": ["max_lead_time"], "count": 2}, output_path=path)
+            self.assertEqual((saved["tco"], len(saved["exceptions"])), (160, 2))
+            with open(path, encoding="utf-8") as f:
+                self.assertIn("p,slow,10,5,50,0", f.read())
+            short = answer("write_award", **asked, exceptions={"rules": ["max_lead_time"], "count": 0},
+                           output_path=os.path.join(folder, "none.csv"))
+            self.assertEqual(short["status"], "infeasible")
+        self.assertTrue(call("find_exceptions", **asked, rules=["global_share_cap"])["isError"])
+
+    def test_the_saved_exceptions_are_the_ones_asked_for_when_none_is_needed(self):
+        rows = [{"part": "p", "supplier": s, "demand": 10, "unit_cost": c, "min_suppliers": 2, "min_award_pct": 30}
+                for s, c in (("a", 5), ("b", 9))]
+        with tempfile.TemporaryDirectory() as folder:
+            saved = answer("write_award", rows=rows, exceptions={"rules": ["min_suppliers"], "count": 1},
+                           output_path=os.path.join(folder, "award.csv"))
+        self.assertEqual((saved["tco"], len(saved["exceptions"])), (50, 1))
+
     def test_the_rest_answer(self):
         self.assertEqual(answer("validate_data", file=TINY)["status"], "ok")
         self.assertEqual(len(answer("read_rules", file=SAMPLE)["parts"]), 2)

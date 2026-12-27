@@ -1,10 +1,14 @@
 """The command line, run for real: arguments, exit codes, JSON and text."""
 
+import contextlib
+import io
 import os
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
+from p2clpfd.cli import main
 from p2clpfd.engine import find_swipl
 from tests.helpers import ADVANCED, BLOCKED, MCU_EVENT, SAMPLE, TINY, TINY_MULTIPERIOD, cli, cli_json, write
 
@@ -158,10 +162,12 @@ class TestSetup(unittest.TestCase):
             self.assertIn("already exists", cli("sample", path, expect=BAD_INPUT).stderr)
 
     def test_a_missing_swi_prolog_says_how_to_get_it(self):
+        # In this process, because Windows gives a new one its own ProgramFiles.
         nowhere = dict.fromkeys(("PATH", "PROGRAMFILES", "PROGRAMFILES(X86)"), "/nonexistent")
-        err = cli("solve", TINY, env={**nowhere, "P2CLPFD_SWIPL": ""}, expect=BAD_INPUT).stderr
-        self.assertIn("brew install swi-prolog", err)
-        self.assertNotIn("Traceback", err)
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {**nowhere, "P2CLPFD_SWIPL": ""}), contextlib.redirect_stderr(err):
+            self.assertEqual(main(["solve", TINY]), BAD_INPUT)
+        self.assertIn("brew install swi-prolog", err.getvalue())
 
     def test_a_named_swi_prolog_is_used(self):
         env = {"PATH": "/nonexistent", "P2CLPFD_SWIPL": find_swipl()}

@@ -28,7 +28,7 @@ from typing import Any, Optional
 from .audit import check, embed
 from .errors import EngineError
 from .safety import REPORT_MARK
-from .text import SHARE_RULES, fix, left_out, limit, money, percent, price, share, span, units
+from .text import SHARE_RULES, fix, left_out, limit, money, percent, price, share, span
 
 # ── the reasoning ─────────────────────────────────────────────────────────
 
@@ -159,6 +159,36 @@ _RULES = {
         "single chokepoint cannot carry the whole portfolio.",
         "A 25% route cap keeps at most a quarter of your volume behind any "
         "one border crossing.",
+    ),
+    "spend_share_cap": (
+        "cap on share of spend",
+        "The most of the award's own spend any one supplier may have. One-off charges count, rebates do not.",
+        "If the award comes to 20,000, a 40% cap stops supplier2 at 8,000. If a dearer award is needed, the 8,000 moves with it.",
+    ),
+    "spend_cap": (
+        "spend limit",
+        "The most this supplier may be paid in all, before rebates.",
+        "With a limit of 10,000, supplier2 can win parts worth 10,000 together and no more.",
+    ),
+    "min_total_award": (
+        "smallest total award",
+        "The supplier takes nothing at all, or at least this much business across every part.",
+        "At 5,000, supplier2 cannot be used for one small part worth 900.",
+    ),
+    "group_share_min": (
+        "minimum share for a group",
+        "The least of the award's spend that must go to a group of suppliers, such as local or diverse ones.",
+        "At 30%, an award of 20,000 places at least 6,000 with local suppliers between them.",
+    ),
+    "group_share_max": (
+        "maximum share for a group",
+        "The most of the award's spend that may go to a group of suppliers taken together.",
+        "At 25%, an award of 20,000 places at most 5,000 with suppliers new to you.",
+    ),
+    "max_total_suppliers": (
+        "maximum suppliers in all",
+        "The most suppliers that may win anything in the whole award.",
+        "At 2, the third supplier wins nothing, even on the parts where they are cheapest.",
     ),
 }
 
@@ -308,13 +338,15 @@ def award_csv(solution: dict) -> str:
     from .safety import AWARD_HEADER
 
     out = io.StringIO()
-    out.write(AWARD_HEADER + "\n")
+    bundled = any("bundle" in row for entry in solution["allocations"] for row in entry["suppliers"])
+    out.write(AWARD_HEADER + (",bundle" if bundled else "") + "\n")
     writer = csv.writer(out, lineterminator="\n")
     for entry in solution["allocations"]:
         for row in entry["suppliers"]:
             # A name that starts like a formula would run as one in Excel.
-            names = ["'" + n if n[:1] in "=+-@" else n for n in (entry["part"], row["supplier"])]
-            writer.writerow([*names, row["qty"], row["unit_cost"], row["subtotal"], row["fixed_cost"]])
+            names = ["'" + n if n[:1] in "=+-@" else n for n in (entry["part"], row["supplier"], row.get("bundle", ""))]
+            line = [*names[:2], row["qty"], row["unit_cost"], row["subtotal"], row["fixed_cost"]]
+            writer.writerow(line + names[2:] if bundled else line)
     return out.getvalue()
 
 
@@ -594,7 +626,7 @@ def _render_award(payload: dict) -> str:
         for supplier in awarded:
             one_off = supplier.get("fixed_cost", 0)
             rows.append([
-                _e(supplier["supplier"]),
+                _e(supplier["supplier"]) + (f" (bundle {_e(supplier['bundle'])})" if "bundle" in supplier else ""),
                 f"{supplier['qty']:,}",
                 f"{share(supplier['qty'], volume)}%",
                 price(supplier.get("unit_cost", 0)),
@@ -708,7 +740,7 @@ def _used_against_limit(payload: dict, binding: dict) -> tuple[str, str]:
     used, most = binding.get("used"), binding.get("limit")
     kind = str(binding.get("constraint"))
     if kind not in SHARE_RULES or not isinstance(used, (int, float)):
-        return _e(units(used)), _e(units(most))
+        return _e(limit(kind, used)), _e(limit(kind, most))
     whole = _whole_for(payload, kind, binding.get("part"))
     if not whole:
         return _e(used), _e(most)
@@ -741,7 +773,7 @@ def _render_sensitivity(payload: dict) -> str:
         rows = [
             [
                 _rule_html(lever["constraint"]),
-                _e(lever.get("supplier") or lever.get("route") or ""),
+                _e(lever.get("supplier") or lever.get("route") or lever.get("group") or ""),
                 _e(lever.get("part") or ""),
                 _e(limit(lever["constraint"], lever.get("relaxed_limit"))),
                 money(lever.get("savings", 0)),
@@ -754,7 +786,7 @@ def _render_sensitivity(payload: dict) -> str:
             "save to move it one step. This is the call sheet.</p>"
         )
         out.append(_table(
-            [("rule", False), ("supplier or route", False), ("part", False),
+            [("rule", False), ("applies to", False), ("part", False),
              ("relax to", True), ("saves", True), ("of total", True)],
             rows, scroll=False,
         ))
@@ -771,7 +803,7 @@ def _render_sensitivity(payload: dict) -> str:
             used, most = _used_against_limit(payload, b)
             rows.append([
                 _rule_html(b["constraint"]),
-                _e(b.get("supplier") or b.get("route") or ""),
+                _e(b.get("supplier") or b.get("route") or b.get("group") or ""),
                 _e(b.get("part") or ""),
                 used,
                 most,
@@ -783,7 +815,7 @@ def _render_sensitivity(payload: dict) -> str:
             "the outcome.</p>"
         )
         out.append(_table(
-            [("rule", False), ("supplier or route", False), ("part", False),
+            [("rule", False), ("applies to", False), ("part", False),
              ("used", True), ("limit", True)],
             rows, scroll=False,
         ))

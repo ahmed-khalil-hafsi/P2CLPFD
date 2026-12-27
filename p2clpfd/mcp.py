@@ -542,7 +542,8 @@ _HANDLERS: dict[str, Callable[[dict], dict]] = {
 
 _SCOPES = {
     "key": "names the quote", "pair": "this supplier on this part", "part": "the part", "supplier": "the supplier, everywhere",
-    "region": "the supplier's region", "route": "the supplier's route", "event": "everyone", "period": "the row",
+    "region": "the supplier's region", "route": "the supplier's route", "group": "the group the supplier is in",
+    "event": "everyone", "period": "the row", "offer": "the supplier's bundle",
 }
 
 

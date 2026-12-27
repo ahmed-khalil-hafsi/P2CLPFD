@@ -1,483 +1,96 @@
-:- module(alloc, [optimize/5, entry/6, entry_cost/3, block_min/4]).
+:- module(alloc, [optimize/3]).
 
 /** <module> Exact allocation optimizer
 
-The numeric core. It knows nothing about parts, suppliers or CSV files: it
-sees *blocks* of integer quantities that must each add up to a demand, and
-*rows* that cap (or floor) totals across blocks.
+The numeric core. It knows nothing about parts, suppliers or CSV files. It
+minimizes the cost of
 
-    block(Id, Demand, NMin, NMax, Entries, Nested)
-        Quantities, one per entry, summing to Demand. Between NMin and NMax
-        of them are non-zero. Nested = [T-Max, ...]: entries whose period is
-        later than T may total at most Max (used by the multi-period model).
+    event(Blocks, Rows, Switches, Packs, NClasses, Unit, MaxOn)
 
-    e(Class, Period, Zero, Modes, Lo, Hi, Rate, Base)
-        One quantity. Zero is `z` if it may be 0, `nz` if it must be active.
-        Modes = [m(Lo,Hi,Price,Fixed), ...] in increasing order: an active
-        quantity X lies in one mode and costs Price*X + Fixed. The last four
-        fields are the linear relaxation Base + Rate*X over Lo..Hi, always
-        at or below the true cost. Built by entry/6.
+    Blocks    see block.pl. Prices are spend: what is paid before rebates.
 
-    row(Sense, Bound, Classes)
-        The total over every entry in Classes is =< Bound (le) or >= (ge).
+    row(Id, Sense, Bound, Weights, Plain)
+        sum of Weight * Total =< Bound (le) or >= Bound (ge), over the totals
+        in Weights = [Index-Weight, ...]. Total J is the units of class J and
+        total NClasses+J its spend. Plain is the list of classes when the row
+        is a plain count of units, else `none`.
 
-Everything is integer arithmetic, so "optimal" means optimal.
+    sw(Classes, Lo, Hi, Levels)
+        A supplier whose terms depend on how much they win in all. Levels =
+        [lv(Kind, Units, Spend, Factor), ...] from least to most: at least so
+        many units and so much spend, and every unit of spend then costs
+        Factor. Kind is `off` for "wins nothing", else `on`. The level is
+        known to lie between Lo and Hi (from 0).
 
-How it works, in three layers:
+    pack(BlockIndexes, [bundle([at(Block, Entry, Rivals), ...]), ...])
+        Entries that are all used or all unused. Rivals are the entries of
+        the same block that cannot be used next to it.
 
-  1. *One block* (block_min/4). Relax each entry to its line, fill demand
-     cheapest-first, and branch only where the relaxed answer breaks a rule
-     (below a minimum order, wrong price break, too few suppliers).
-     The work does not depend on how many units are bought.
+    Unit      Factor of a supplier without a switch. Costs come out in
+              1/Unit of the money in the blocks.
+    MaxOn     At most this many switches may be on, or inf.
+
+How it works:
+
+  1. *One block* is solved by block.pl.
 
   2. *Rows that do not bind* cost nothing: solve every block alone; if the
      rows happen to hold, that is the optimum.
 
-  3. *Rows that bind* get a price. Charging Lambda per unit on a full row
-     separates the blocks again, and for any Lambda the separated optimum is
-     a proven lower bound. A small linear program over the answers seen so
-     far (column generation) finds the best Lambda; repair/6 turns the
-     answers into a legal award; and branching closes whatever gap is left.
-     Rows here are always nested or disjoint, which makes the problem with
-     modes fixed a network flow, so whole-unit answers come for free.
+  3. *Rows that bind* get a price. Charging for each unit, or each coin of
+     spend, on a full row separates the blocks again, and for any charge the
+     separated optimum is a proven lower bound. A small linear program over
+     the answers seen so far (column generation, lp.pl) finds the best
+     charges; mend.pl turns the answers into a legal award.
+
+  4. *Switches* start with their best terms and no obligation, which can only
+     be too cheap. *Packs* are solved together. Branching settles whatever
+     the answers disagree on: first switches, then modes, then quantities.
+
+Everything that decides is integer arithmetic, so "optimal" means optimal.
 */
 
 :- set_prolog_flag(optimise, true).
 :- use_module(library(lists)).
 :- use_module(library(apply)).
 :- use_module(library(pairs)).
+:- use_module(library(record)).
+:- use_module(library(assoc)).
+:- use_module(block).
+:- use_module(lp).
+:- use_module(mend).
+:- use_module(terms).
 
-%% ------------------------------------------------------------------ %%
-%%  Entries                                                            %%
-%% ------------------------------------------------------------------ %%
+%  What stays the same through the search, what one node adds to it, and what
+%  mend.pl needs of both. Each field has a reader, such as g_rows(G, Rows).
+:- record g(blocks, rows, sws, packs, in_pack, nc, unit, max_on, start, deadline, gap, ceil, level, grain).
+:- record n(blocks, rows, bounds, scales, factors).
 
-%! entry(+Class, +Period, +Zero, +Modes, -Entry, -Ok) is det.
-%  Ok is false when the entry can take no value at all.
-entry(J, T, Zero, Modes, e(J,T,Zero,Modes,Lo,Hi,Rate,Base), Ok) :-
-    (   Modes == []
-    ->  Lo = 0, Hi = 0, Rate = 0, Base = 0,
-        ( Zero == z -> Ok = true ; Ok = false )
-    ;   Ok = true,
-        Modes = [m(L0,_,_,_)|_],
-        last(Modes, m(_,Hi,_,_)),
-        (   Zero == nz, Modes = [m(_,_,P,F)]
-        ->  Lo = L0, Rate = P, Base = F
-        ;   ( Zero == z -> Lo = 0 ; Lo = L0 ),
-            relax_modes(Modes, inf, Rate, 0, Base)
-        )
-    ).
-
-relax_modes([], R, R, B, B).
-relax_modes([m(_,Hi,P,F)|Ms], R0, R, B0, B) :-
-    (   F >= 0
-    ->  R1 is P + F // Hi, B1 = B0
-    ;   R1 = P, B1 is min(B0, F)
-    ),
-    ( R0 == inf -> R2 = R1 ; R2 is min(R0, R1) ),
-    relax_modes(Ms, R2, R, B1, B).
-
-%! entry_cost(+Entry, +X, -Cost) is semidet.
-%  True cost of quantity X; fails when X is not allowed.
-entry_cost(e(_,_,z,_,_,_,_,_), 0, C) :- !, C = 0.
-entry_cost(e(_,_,_,Modes,_,_,_,_), X, C) :-
-    X > 0,
-    mode_costs(Modes, X, inf, C),
-    C \== inf.
-
-mode_costs([], _, C, C).
-mode_costs([m(L,H,P,F)|Ms], X, C0, C) :-
-    (   X < L
-    ->  C = C0
-    ;   X =< H
-    ->  C1 is P*X + F,
-        ( C0 == inf -> C2 = C1 ; C2 is min(C0, C1) ),
-        mode_costs(Ms, X, C2, C)
-    ;   mode_costs(Ms, X, C0, C)
-    ).
-
-%% ------------------------------------------------------------------ %%
-%%  One block                                                          %%
-%% ------------------------------------------------------------------ %%
-
-%! block_min(+Block, +Prices, -Cost, -Xs) is semidet.
-%  Cheapest quantities for one block when every unit of class J also pays
-%  arg(J, Prices). Cost includes that charge. Fails if none is legal.
-block_min(block(_,D,NMin,NMax,Es,Nested), Pi, Cost, Xs) :-
-    node(Es, D, NMin, NMax, Nested, Pi, Node),
-    search(Node, D, NMin, NMax, Nested, Pi, none, best(Cost, Xs)).
-
-%  node(LB, Es, Xs, Branch): Branch is `exact` when the relaxed answer is
-%  legal at its relaxed cost, else where to split.
-node(Es0, D, NMin, NMax, Nested, Pi, node(LB, Es, Xs, Branch)) :-
-    count_rules(Es0, NMin, NMax, Es),
-    fill(Es, D, Nested, Pi, Xs, Marg, LB0),
-    assess(Es, Xs, Pi, 0, Active, 0, Gap, 1, none, Where),
-    (   Active < NMin
-    ->  Short is NMin - Active,
-        activation(Es, Xs, 1, Pi, Marg, Incs0),
-        keysort(Incs0, Incs),
-        take_sum(Short, Incs, 0, Extra),
-        LB is LB0 + max(0, Extra),
-        Incs = [_-I|_],
-        Branch = on(I, count)
-    ;   Active > NMax
-    ->  LB = LB0,
-        smallest_optional(Es, Xs, 1, none, I),
-        Branch = on(I, count)
-    ;   Where == none
-    ->  LB = LB0, Branch = exact
-    ;   LB = LB0, Branch = on(Where, Gap)
-    ).
-
-%  Supplier-count propagation: with exactly NMin candidates left, all of
-%  them are in; with NMax already in, everyone else is out.
-count_rules(Es, 0, NMax, Es) :- NMax >= 1000, !.
-count_rules(Es0, NMin, NMax, Es) :-
-    tally(Es0, 0, In, 0, May),
-    In =< NMax,
-    Can is In + May,
-    Can >= NMin,
-    (   May =:= 0 -> Es = Es0
-    ;   In =:= NMax -> maplist(close_entry, Es0, Es)
-    ;   Can =:= NMin -> maplist(force_entry, Es0, Es)
-    ;   Es = Es0
-    ).
-
-tally([], I, I, M, M).
-tally([e(_,_,Z,Ms,_,_,_,_)|Es], I0, I, M0, M) :-
-    (   Z == nz -> I1 is I0+1, M1 = M0
-    ;   Ms == [] -> I1 = I0, M1 = M0
-    ;   I1 = I0, M1 is M0+1
-    ),
-    tally(Es, I1, I, M1, M).
-
-close_entry(E, E1) :-
-    E = e(J,T,Z,_,_,_,_,_),
-    ( Z == nz -> E1 = E ; entry(J, T, z, [], E1, _) ).
-force_entry(E, E1) :-
-    E = e(J,T,Z,Ms,_,_,_,_),
-    ( Z == z, Ms \== [] -> entry(J, T, nz, Ms, E1, _) ; E1 = E ).
-
-%! fill(+Entries, +Demand, +Nested, +Prices, -Xs, -Marginal, -LB) is semidet.
-%  Minimum of the relaxation: everyone at Lo, then cheapest rate first.
-fill(Es, D, Nested, Pi, Xs, Marg, LB) :-
-    rates(Es, Pi, D, Rem, 0, LB0, Keys0),
-    Rem >= 0,
-    keysort(Keys0, Keys),
-    (   Nested == []
-    ->  pour(Keys, Rem, LB0, LB, Marg)
-    ;   nested_room(Nested, Es, Room),
-        pour_nested(Keys, Rem, Room, LB0, LB, Marg)
-    ),
-    xs(Keys0, Xs).
-
-rates([], _, Rem, Rem, LB, LB, []).
-rates([e(J,T,_,_,Lo,Hi,R0,B)|Es], Pi, D0, D, LB0, LB, [R-x(Lo,Hi,T,_)|Ks]) :-
-    arg(J, Pi, P),
-    R is R0 + P,
-    D1 is D0 - Lo,
-    LB1 is LB0 + B + R*Lo,
-    rates(Es, Pi, D1, D, LB1, LB, Ks).
-
-pour([], 0, LB, LB, 0).
-pour([R-x(Lo,Hi,_,X)|Ks], Rem, LB0, LB, Marg) :-
-    Room is Hi - Lo,
-    (   Rem =< Room
-    ->  X is Lo + Rem,
-        LB is LB0 + R*Rem,
-        Marg = R,
-        at_lo(Ks)
-    ;   X = Hi,
-        Rem1 is Rem - Room,
-        LB1 is LB0 + R*Room,
-        pour(Ks, Rem1, LB1, LB, Marg)
-    ).
-
-at_lo([]).
-at_lo([_-x(Lo,_,_,Lo)|Ks]) :- at_lo(Ks).
-
-xs([], []).
-xs([_-x(_,_,_,X)|Ks], [X|Xs]) :- xs(Ks, Xs).
-
-%  Nested caps: greedy stays optimal because the caps form a chain.
-nested_room([], _, []).
-nested_room([T-Max|Ns], Es, [T-Left|Rs]) :-
-    later_lo(Es, T, 0, Used),
-    Left is Max - Used,
-    Left >= 0,
-    nested_room(Ns, Es, Rs).
-
-later_lo([], _, U, U).
-later_lo([e(_,T1,_,_,Lo,_,_,_)|Es], T, U0, U) :-
-    ( T1 > T -> U1 is U0 + Lo ; U1 = U0 ),
-    later_lo(Es, T, U1, U).
-
-pour_nested([], 0, _, LB, LB, 0).
-pour_nested([R-x(Lo,Hi,T,X)|Ks], Rem, Room, LB0, LB, Marg) :-
-    chain_room(Room, T, Rem, Most),
-    Take is min(Most, Hi - Lo),
-    X is Lo + Take,
-    LB1 is LB0 + R*Take,
-    Rem1 is Rem - Take,
-    chain_take(Room, T, Take, Room1),
-    (   Rem1 =:= 0
-    ->  at_lo(Ks), LB = LB1, Marg = R
-    ;   pour_nested(Ks, Rem1, Room1, LB1, LB, Marg)
-    ).
-
-chain_room([], _, M, M).
-chain_room([T-L|Rs], T1, M0, M) :-
-    ( T1 > T -> M1 is min(M0, L) ; M1 = M0 ),
-    chain_room(Rs, T1, M1, M).
-chain_take([], _, _, []).
-chain_take([T-L|Rs], T1, N, [T-L1|Out]) :-
-    ( T1 > T -> L1 is L - N ; L1 = L ),
-    chain_take(Rs, T1, N, Out).
-
-%  Compare the relaxed answer with the real rules; remember the worst
-%  offender. Gap `illegal` (not in any mode) outranks any cost gap.
-assess([], [], _, A, A, G, G, _, W, W).
-assess([E|Es], [X|Xs], Pi, A0, A, G0, G, I, W0, W) :-
-    E = e(_,_,Z,Ms,_,_,R,B),
-    (   X =:= 0, Z == z
-    ->  A1 = A0, G1 = G0, W1 = W0
-    ;   A1 is A0 + 1,
-        (   Z == nz, Ms = [_]
-        ->  G1 = G0, W1 = W0
-        ;   mode_costs(Ms, X, inf, C),
-            (   C == inf
-            ->  ( G0 == illegal -> G1 = G0, W1 = W0 ; G1 = illegal, W1 = I )
-            ;   ( Z == z -> D is C - R*X ; D is C - R*X - B ),
-                (   G0 \== illegal, D > G0
-                ->  G1 = D, W1 = I
-                ;   G1 = G0, W1 = W0
-                )
-            )
-        )
-    ),
-    I1 is I + 1,
-    assess(Es, Xs, Pi, A1, A, G1, G, I1, W1, W).
-
-%  Least extra cost of switching on each idle entry, given the marginal
-%  price of a unit. By duality the sum of the cheapest few is a valid
-%  addition to the bound.
-activation([], [], _, _, _, []).
-activation([e(J,_,Z,Ms,_,_,_,_)|Es], [X|Xs], I, Pi, Marg, Out) :-
-    (   X =:= 0, Z == z, Ms \== []
-    ->  arg(J, Pi, P),
-        Shift is P - Marg,
-        cheapest_start(Ms, Shift, inf, Inc),
-        Out = [Inc-I|Out1]
-    ;   Out = Out1
-    ),
-    I1 is I + 1,
-    activation(Es, Xs, I1, Pi, Marg, Out1).
-
-cheapest_start([], _, C, C).
-cheapest_start([m(L,H,P,F)|Ms], Shift, C0, C) :-
-    R is P + Shift,
-    ( R >= 0 -> C1 is F + R*L ; C1 is F + R*H ),
-    ( C0 == inf -> C2 = C1 ; C2 is min(C0, C1) ),
-    cheapest_start(Ms, Shift, C2, C).
-
-take_sum(0, _, S, S) :- !.
-take_sum(N, [I-_|Is], S0, S) :-
-    S1 is S0 + I, N1 is N - 1,
-    take_sum(N1, Is, S1, S).
-
-smallest_optional([], [], _, B, I) :- B = _-I.
-smallest_optional([e(_,_,Z,_,_,_,_,_)|Es], [X|Xs], N, B0, I) :-
-    (   Z == z, X > 0, ( B0 == none -> true ; B0 = Y-_, X < Y )
-    ->  B1 = X-N
-    ;   B1 = B0
-    ),
-    N1 is N + 1,
-    smallest_optional(Es, Xs, N1, B1, I).
-
-%  Depth-first, better bound first.
-search(node(LB, Es, Xs, Branch), D, NMin, NMax, Ne, Pi, B0, B) :-
-    (   B0 = best(U,_), LB >= U
-    ->  B = B0
-    ;   Branch == exact
-    ->  B = best(LB, Xs)
-    ;   try_as_is(Es, Xs, NMin, NMax, Pi, B0, B1),
-        Branch = on(I, _),
-        nth1(I, Xs, X),
-        split_at(I, Es, X, EsA, EsB),
-        ( EsA \== none, node(EsA, D, NMin, NMax, Ne, Pi, NA) -> true ; NA = none ),
-        ( EsB \== none, node(EsB, D, NMin, NMax, Ne, Pi, NB) -> true ; NB = none ),
-        ordered(NA, NB, N1, N2),
-        search_opt(N1, D, NMin, NMax, Ne, Pi, B1, B2),
-        search_opt(N2, D, NMin, NMax, Ne, Pi, B2, B)
-    ),
-    B \== none.
-
-search_opt(none, _, _, _, _, _, B, B) :- !.
-search_opt(N, D, NMin, NMax, Ne, Pi, B0, B) :-
-    ( search(N, D, NMin, NMax, Ne, Pi, B0, B1) -> B = B1 ; B = B0 ).
-
-ordered(none, B, B, none) :- !.
-ordered(A, none, A, none) :- !.
-ordered(A, B, N1, N2) :-
-    A = node(LA,_,_,_), B = node(LB,_,_,_),
-    ( LB < LA -> N1 = B, N2 = A ; N1 = A, N2 = B ).
-
-%  The relaxed quantities may be legal at a higher true cost: that is an
-%  incumbent for free.
-try_as_is(Es, Xs, NMin, NMax, Pi, B0, B) :-
-    (   true_cost(Es, Xs, Pi, 0, C, 0, A),
-        A >= NMin, A =< NMax,
-        ( B0 = best(U,_) -> C < U ; true )
-    ->  B = best(C, Xs)
-    ;   B = B0
-    ).
-
-true_cost([], [], _, C, C, A, A).
-true_cost([E|Es], [X|Xs], Pi, C0, C, A0, A) :-
-    entry_cost(E, X, CX),
-    arg(1, E, J), arg(J, Pi, P),
-    C1 is C0 + CX + P*X,
-    ( X > 0 -> A1 is A0 + 1 ; A1 = A0 ),
-    true_cost(Es, Xs, Pi, C1, C, A1, A).
-
-%! split_at(+I, +Entries, +X, -Low, -High) is det.
-%  Partition entry I's options around X. Every legal value is in exactly
-%  one side, and each side is strictly smaller.
-split_at(I, Es, X, EsA, EsB) :-
-    I0 is I - 1,
-    length(Pre, I0),
-    append(Pre, [E|Post], Es),
-    split_entry(E, X, A, B),
-    ( A == none -> EsA = none ; append(Pre, [A|Post], EsA) ),
-    ( B == none -> EsB = none ; append(Pre, [B|Post], EsB) ).
-
-split_entry(e(J,T,Z,Ms,_,_,_,_), X, A, B) :-
-    (   ( Z == z, Ms = [_] ; Z == z, X =:= 0 )
-    ->  LowMs = [], HighMs = Ms
-    ;   split_modes(Ms, X, Low0, High0),
-        (   High0 == []
-        ->  append(LowMs, [M], Low0), HighMs = [M]
-        ;   LowMs = Low0, HighMs = High0
-        )
-    ),
-    entry(J, T, Z, LowMs, A0, OkA),
-    ( OkA == true -> A = A0 ; A = none ),
-    entry(J, T, nz, HighMs, B0, OkB),
-    ( OkB == true -> B = B0 ; B = none ).
-
-split_modes([], _, [], []).
-split_modes([M|Ms], X, Low, High) :-
-    M = m(L,_,_,_),
-    (   L =< X
-    ->  Low = [M|Low1], split_modes(Ms, X, Low1, High)
-    ;   Low = [], High = [M|Ms]
-    ).
-
-%% ------------------------------------------------------------------ %%
-%%  Many blocks                                                        %%
-%% ------------------------------------------------------------------ %%
-
-%! optimize(+Blocks, +Rows, +NClasses, +Options, -Result) is det.
+%! optimize(+Event, +Options, -Result) is det.
 %
 %  Result = optimal(Cost, Solution)
-%         | feasible(Cost, LowerBound, Solution)   time ran out
+%         | feasible(Cost, LowerBound, Solution)   stopped early
 %         | infeasible                             proven
 %         | unknown(LowerBound)                    time ran out, none found
 %  Solution = [Id-Xs, ...] in block order.
-%  Options: gap(G) after 100 nodes, stop once within G (0.000001 = a
-%  millionth) of the bound; deadline(T) absolute time; cutoff(U) ignore costs >= U (then
-%  `infeasible` means "nothing cheaper than U").
-optimize(Blocks, Rows0, NC, Options, Result) :-
+%  Options: gap(inf) stop at the first award; gap(G) after 2 seconds, stop once within G (0.000001 = a
+%  millionth) of the bound; deadline(T) absolute time; cutoff(U) ignore costs
+%  >= U (then `infeasible` means "nothing cheaper than U").
+optimize(event(Blocks, Rows0, Sws, Packs, NC, Unit, MaxOn), Options, Result) :-
     ( memberchk(deadline(DL), Options) -> true ; DL = inf ),
     ( memberchk(cutoff(Cut), Options) -> true ; Cut = inf ),
     ( memberchk(gap(Gap), Options) -> true ; Gap = 0 ),
     class_limits(Blocks, NC, Maxes),
     exclude(slack_row(Maxes), Rows0, Rows),
-    zeros(NC, Pi0),
-    (   evaluate(Blocks, Pi0, Cost0, Sol0)
-    ->  totals(Blocks, Sol0, NC, Tot0),
-        (   geq(Cost0, Cut)
-        ->  Result = infeasible
-        ;   forall_row_ok(Rows, Tot0)
-        ->  Result = optimal(Cost0, Sol0)
-        ;   coupled(Blocks, Rows, NC, DL, Cut, Gap, Cost0, Sol0, Result)
-        )
-    ;   Result = infeasible
-    ).
-
-geq(_, inf) :- !, fail.
-geq(A, B) :- A >= B.
-
-zeros(N, T) :- length(L, N), maplist(=(0), L), T =.. [pi|L].
-
-evaluate([], _, 0, []).
-evaluate(Bs, Pi, Cost, Sol) :- evaluate(Bs, Pi, 0, Cost, Sol).
-evaluate([], _, C, C, []).
-evaluate([B|Bs], Pi, C0, C, [Id-Xs|Sol]) :-
-    arg(1, B, Id),
-    block_min(B, Pi, CB, Xs), !,
-    C1 is C0 + CB,
-    evaluate(Bs, Pi, C1, C, Sol).
-
-class_limits(Blocks, NC, Maxes) :-
-    zeros(NC, Maxes),
-    ( member(block(_,D,_,_,Es,_), Blocks),
-      add_limits(Es, D, Maxes), fail ; true ).
-add_limits([], _, _).
-add_limits([e(J,_,_,_,_,Hi,_,_)|Es], D, M) :-
-    arg(J, M, V), V1 is V + min(Hi, D), nb_setarg(J, M, V1),
-    add_limits(Es, D, M).
-
-slack_row(Maxes, row(le, B, Cs)) :- sum_args(Cs, Maxes, 0, S), S =< B.
-slack_row(_, row(ge, B, _)) :- B =< 0.
-
-sum_args([], _, S, S).
-sum_args([C|Cs], T, S0, S) :- arg(C, T, V), S1 is S0 + V, sum_args(Cs, T, S1, S).
-
-%! totals(+Blocks, +Solution, +NC, -Totals): units per class.
-totals(Blocks, Sol, NC, Tot) :-
-    zeros(NC, Tot),
-    add_totals(Blocks, Sol, Tot).
-add_totals([], [], _).
-add_totals([block(_,_,_,_,Es,_)|Bs], [_-Xs|Ss], Tot) :-
-    add_block(Es, Xs, Tot),
-    add_totals(Bs, Ss, Tot).
-add_block([], [], _).
-add_block([E|Es], [X|Xs], Tot) :-
-    ( X =:= 0 -> true ; arg(1, E, J), arg(J, Tot, V), V1 is V + X, setarg(J, Tot, V1) ),
-    add_block(Es, Xs, Tot).
-
-forall_row_ok([], _).
-forall_row_ok([R|Rs], Tot) :- row_ok(R, Tot), forall_row_ok(Rs, Tot).
-row_ok(row(S,B,Cs), Tot) :-
-    sum_args(Cs, Tot, 0, V), ( S == le -> V =< B ; V >= B ).
-
-solution_cost(Blocks, Sol, Cost) :- solution_cost(Blocks, Sol, 0, Cost).
-solution_cost([], [], C, C).
-solution_cost([block(_,_,_,_,Es,_)|Bs], [_-Xs|Ss], C0, C) :-
-    plain_cost(Es, Xs, C0, C1),
-    solution_cost(Bs, Ss, C1, C).
-plain_cost([], [], C, C).
-plain_cost([E|Es], [X|Xs], C0, C) :-
-    entry_cost(E, X, CX), C1 is C0 + CX, plain_cost(Es, Xs, C1, C).
-
-%% ------------------------------------------------------------------ %%
-%%  Rows that bind                                                     %%
-%% ------------------------------------------------------------------ %%
-
-%  Costs are multiplied by this inside the coupled search so that a row
-%  price can be a fraction of a cost unit while staying an integer.
-price_grain(1024).
-
-coupled(Blocks, Rows, NC, DL, Cut, Gap, Cost0, Sol0, Result) :-
-    ceiling_cost(Blocks, 0, Ceil),
-    S = st(none, none, Cut, 0),              % best cost, solution, cutoff, nodes
-    G = ctx(Rows, NC, lim(DL, Gap), Ceil),
-    totals(Blocks, Sol0, NC, Tot0),
-    row_activity(Rows, Tot0, Act0),
-    First = col(Cost0, Act0, Sol0),
-    branch([bb(Cost0, Blocks, [First], [])], G, S, LBEnd),
-    S = st(U, Best, _, _),
+    spend_level(Blocks, Level),
+    grain(Rows, Sws, NC, Grain),
+    ceiling_cost(Blocks, Unit, 0, Ceil),
+    pack_flags(Packs, Blocks, InPack),
+    get_time(T0),
+    G = g(Blocks, Rows, Sws, Packs, InPack, NC, Unit, MaxOn, T0, DL, Gap, Ceil, Level, Grain),
+    S = st(none, none, Cut, 0, none),        % best cost, solution, cutoff, nodes, last polished
+    branch([bb(0, Blocks, Sws, [], none)], G, S, LBEnd),
+    S = st(U, Best, _, _, _),
     (   LBEnd == done
     ->  ( U == none -> Result = infeasible ; Result = optimal(U, Best) )
     ;   U == none
@@ -487,33 +100,161 @@ coupled(Blocks, Rows, NC, DL, Cut, Gap, Cost0, Sol0, Result) :-
     ;   Result = feasible(U, LBEnd, Best)
     ).
 
+geq(_, inf) :- !, fail.
+geq(A, B) :- A >= B.
+
+zeros(N, T) :- length(L, N), maplist(=(0), L), T =.. [z|L].
+
+%  Row charges are whole multiples of 1/Grain. A charge on spend is a small
+%  fraction, so it needs a finer grain than a charge per unit.
+grain(Rows, Sws, NC, Grain) :-
+    findall(W, ( member(row(_,_,_,Ws,none), Rows), member(I-W0, Ws), I > NC, W is abs(W0) ), L),
+    (   L == [], \+ ( member(sw(_,_,_,Lv), Sws), member(lv(_,_,Sp,_), Lv), Sp > 0 )
+    ->  Grain = 1024
+    ;   max_list([1|L], W),
+        Grain is 1048576 << max(0, msb(W) - 5)
+    ).
+
+%  Typical spend per unit, to put rows on spend and on units on one scale.
+spend_level(Blocks, Level) :-
+    findall(D-V, ( member(block(_,D,_,_,Es,_,_), Blocks), member(e(_,_,_,[m(_,_,P,_)|_],_,_,_,_), Es),
+                   V is D*abs(P) ), DV),
+    pairs_keys_values(DV, Ds, Vs), sum_list(Ds, D), sum_list(Vs, V),
+    Level is max(1.0, V / max(1, D)).
+
+class_limits(Blocks, NC, Maxes) :-
+    N is 2*NC, zeros(N, Maxes),
+    ( member(block(_,D,_,_,Es,_,_), Blocks), member(e(J,_,_,Ms,_,Hi,_,_), Es),
+      add_to(Maxes, J, min(Hi, D)),
+      findall(C, ( member(m(_,H,P,F), Ms), C is P*min(H,D) + F ), Cs), Cs \== [],
+      max_list(Cs, C), add_to(Maxes, NC+J, C),
+      fail ; true ).
+add_to(T, I0, X) :- I is I0, arg(I, T, V), V1 is V + X, nb_setarg(I, T, V1).
+
+slack_row(Maxes, row(_,le,B,Ws,_)) :- most_activity(Ws, Maxes, 0, S), S =< B.
+slack_row(_, row(_,ge,B,Ws,_)) :- B =< 0, \+ ( member(_-W, Ws), W < 0 ).
+most_activity([], _, S, S).
+most_activity([I-W|Ws], T, S0, S) :-
+    ( W > 0 -> arg(I, T, V), S1 is S0 + W*V ; S1 = S0 ), most_activity(Ws, T, S1, S).
+
 %  No legal award can cost more than this.
-ceiling_cost([], C, C).
-ceiling_cost([block(_,D,_,_,Es,_)|Bs], C0, C) :-
-    worst(Es, D, 0, W), C1 is C0 + W, ceiling_cost(Bs, C1, C).
+ceiling_cost([], _, C, C).
+ceiling_cost([block(_,D,_,_,Es,_,_)|Bs], Unit, C0, C) :-
+    worst(Es, D, 0, W), C1 is C0 + W*Unit, ceiling_cost(Bs, Unit, C1, C).
 worst([], _, W, W).
 worst([e(_,_,_,Ms,_,_,_,_)|Es], D, W0, W) :-
     findall(V, ( member(m(_,H,P,F), Ms), V is max(0, P*min(H,D)) + max(0, F) ), Vs),
     ( Vs == [] -> W1 = W0 ; max_list(Vs, V), W1 is W0 + V ),
     worst(Es, D, W1, W).
 
-row_activity([], _, []).
-row_activity([row(S,_,Cs)|Rs], Tot, [A|As]) :-
-    sum_args(Cs, Tot, 0, V),
-    ( S == le -> A = V ; A is -V ),
-    row_activity(Rs, Tot, As).
-row_bound(row(le,B,_), B).
-row_bound(row(ge,B,_), B1) :- B1 is -B.
+pack_flags([], _, none) :- !.
+pack_flags(Packs, Blocks, Flags) :-
+    length(Blocks, N), zeros(N, Flags),
+    ( member(pack(Is,_), Packs), member(I, Is), nb_setarg(I, Flags, 1), fail ; true ).
+
+%% ------------------------------------------------------------------ %%
+%%  Totals and what a solution really costs                            %%
+%% ------------------------------------------------------------------ %%
+
+%! totals(+Blocks, +Solution, +NC, -Totals)
+%  Units per class, spend per class, and what waiting saves on it all.
+totals(Blocks, Sol, NC, Tot) :-
+    N is 2*NC + 1, zeros(N, Tot),
+    add_totals(Blocks, Sol, NC, N, Tot).
+add_totals([], [], _, _, _).
+add_totals([block(_,_,_,_,Es,_,H)|Bs], [_-Xs|Ss], NC, N, Tot) :-
+    add_block(Es, Xs, NC, H, N, Tot),
+    add_totals(Bs, Ss, NC, N, Tot).
+add_block([], [], _, _, _, _).
+add_block([E|Es], [X|Xs], NC, H, N, Tot) :-
+    (   X =:= 0 -> true
+    ;   arg(1, E, J), arg(J, Tot, V), V1 is V + X, setarg(J, Tot, V1),
+        entry_cost(E, X, C),
+        K is NC + J, arg(K, Tot, W), W1 is W + C, setarg(K, Tot, W1),
+        ( H =:= 0 -> true ; arg(2, E, T), arg(N, Tot, Q), Q1 is Q + H*T*X, setarg(N, Tot, Q1) )
+    ),
+    add_block(Es, Xs, NC, H, N, Tot).
+
+%  Cost of the totals at given factors, one per class.
+factored_cost(Tot, Factors, NC, Unit, Cost) :-
+    N is 2*NC + 1, arg(N, Tot, Q), C0 is -Q*Unit,
+    factored_cost(1, NC, Tot, Factors, C0, Cost).
+factored_cost(J, NC, _, _, C, C) :- J > NC, !.
+factored_cost(J, NC, Tot, Fs, C0, C) :-
+    K is NC + J, arg(K, Tot, S), arg(J, Fs, F), C1 is C0 + S*F, J1 is J + 1,
+    factored_cost(J1, NC, Tot, Fs, C1, C).
+
+%! factors(+Switches, +NC, +Unit, -Factors): the best terms still open.
+factors(Sws, NC, Unit, Fs) :-
+    length(L, NC), maplist(=(Unit), L), Fs =.. [f|L],
+    set_factors(Sws, Fs).
+set_factors([], _).
+set_factors([sw(Js,_,Hi,Lv)|Ss], Fs) :-
+    nth0(Hi, Lv, lv(_,_,_,F)), put_all(Js, F, Fs), set_factors(Ss, Fs).
+put_all([], _, _).
+put_all([J|Js], F, Fs) :- setarg(J, Fs, F), put_all(Js, F, Fs).
+
+won(Js, Tot, NC, U, S) :- won(Js, Tot, NC, 0, U, 0, S).
+won([], _, _, U, U, S, S).
+won([J|Js], Tot, NC, U0, U, S0, S) :-
+    arg(J, Tot, A), K is NC + J, arg(K, Tot, B),
+    U1 is U0 + A, S1 is S0 + B, won(Js, Tot, NC, U1, U, S1, S).
+
+%  The best level a supplier's total reaches; `none` if it reaches none.
+reached(Lv, U, S, Level) :- reached(Lv, 0, U, S, none, Level).
+reached([], _, _, _, L, L).
+reached([lv(Kind,Um,Sm,_)|Lv], I, U, S, L0, L) :-
+    (   ( Kind == off -> U =:= 0 ; U >= Um, S >= Sm ) -> L1 = I ; L1 = L0 ),
+    I1 is I + 1, reached(Lv, I1, U, S, L1, L).
+
+%  Take note of an award if it is legal by the event's own rules, at the
+%  terms it really earns, whatever this node assumed about it.
+offer(Blocks, Sol, Tot, G, S) :-
+    g_rows(G, GRows), g_sws(G, GSws), g_nc(G, GNc), g_max_on(G, GMaxOn), g_packs(G, GPacks), g_unit(G, GUnit),
+    (   rows_hold(GRows, Tot),
+        earned(GSws, Tot, GNc, 0, On, Settled),
+        ( GMaxOn == inf -> true ; On =< GMaxOn ),
+        packs_hold(GPacks, Blocks, Sol)
+    ->  factors(Settled, GNc, GUnit, Fs),
+        factored_cost(Tot, Fs, GNc, GUnit, Cost),
+        upper(S, U),
+        (   geq(Cost, U) -> true
+        ;   nb_setarg(1, S, Cost), nb_setarg(2, S, Sol)
+        )
+    ;   true
+    ).
+
+earned([], _, _, N, N, []).
+earned([sw(Js,_,_,Lv)|Ss], Tot, NC, N0, N, [sw(Js,L,L,Lv)|Out]) :-
+    won(Js, Tot, NC, U, Sp),
+    reached(Lv, U, Sp, L), L \== none,
+    ( U > 0 -> N1 is N0 + 1 ; N1 = N0 ),
+    earned(Ss, Tot, NC, N1, N, Out).
+
+rows_hold([], _).
+rows_hold([row(_,S,B,Ws,_)|Rs], Tot) :-
+    weigh(Ws, Tot, 0, V), ( S == le -> V =< B ; V >= B ), rows_hold(Rs, Tot).
+weigh([], _, V, V).
+weigh([I-W|Ws], Tot, V0, V) :- arg(I, Tot, X), V1 is V0 + W*X, weigh(Ws, Tot, V1, V).
+
+packs_hold([], _, _) :- !.
+packs_hold(Packs, _, Sol) :-
+    SA =.. [s|Sol],
+    \+ ( member(pack(_,Bns), Packs), member(bundle(Ats), Bns), \+ bundle_holds(Ats, SA) ).
+bundle_holds(Ats, SA) :-
+    (   \+ ( member(at(B,E,_), Ats), at_entry(SA, B, E, X), X > 0 ) -> true
+    ;   \+ ( member(at(B,E,Rv), Ats),
+             ( at_entry(SA, B, E, 0) ; member(R, Rv), at_entry(SA, B, R, Y), Y > 0 ) )
+    ).
+at_entry(SA, B, E, X) :- arg(B, SA, _-Xs), nth1(E, Xs, X).
 
 upper(S, U) :-
     arg(1, S, U0), arg(3, S, Cut),
     ( U0 == none -> U = Cut ; Cut == inf -> U = U0 ; U is min(U0, Cut) ).
 
-offer(S, Cost, Sol) :-
-    upper(S, U),
-    (   geq(Cost, U) -> true
-    ;   nb_setarg(1, S, Cost), nb_setarg(2, S, Sol)
-    ).
+%% ------------------------------------------------------------------ %%
+%%  The search                                                         %%
+%% ------------------------------------------------------------------ %%
 
 %! branch(+Queue, +Ctx, +State, -LB)
 %  Best-bound search with plunges. Queue is ordered by lower bound; the
@@ -524,25 +265,26 @@ branch(Queue, G, S, End) :- branch(Queue, none, 0, G, S, End).
 
 branch([], none, _, _, _, done) :- !.
 branch(Queue, Dive, Depth, G, S, End) :-
+    g_deadline(G, GDeadline), g_gap(G, GGap), g_start(G, GStart),
     (   Dive == none -> Queue = [Node|Rest] ; Node = Dive, Rest = Queue ),
-    Node = bb(LB, Blocks, Cols, Pi),
-    upper(S, U),
+    Node = bb(LB, _, _, _, _),
+    upper(S, U), arg(4, S, N0),
     (   geq(LB, U)
     ->  ( Dive == none -> End = done ; branch(Rest, none, 0, G, S, End) )
-    ;   G = ctx(_,_,Lim,_),
-        least_bound(Rest, LB, Least),
-        ( late(Lim) ; close_enough(Lim, S, Least) )
+    ;   least_bound(Rest, LB, Least),
+        ( N0 > 0, late(GDeadline) ; close_enough(GGap, GStart, S, Least) )
     ->  End = Least
-    ;   arg(4, S, N0), N1 is N0 + 1, nb_setarg(4, S, N1),
-        bound(Blocks, Cols, Pi, G, S, Out),
-        (   Out = open(LB1, Blocks1, Mix, Pi1, Timed)
-        ->  upper(S, U1),
+    ;   N1 is N0 + 1, nb_setarg(4, S, N1),
+        ( Dive == none -> polish(G, S) ; true ),
+        (   bound(Node, G, S, Open, Mix, Timed)
+        ->  Open = bb(LB1, _, _, _, _),
+            upper(S, U1),
             (   geq(LB1, U1)
             ->  branch(Rest, none, 0, G, S, End)
             ;   Timed == true
             ->  End0 is max(LB, LB1),
                 least_bound(Rest, End0, End)
-            ;   children(Blocks1, Mix, LB1, Pi1, Kids)
+            ;   children(Open, Mix, G, S, Kids)
             ->  (   Depth < 60,
                     ( Depth > 0 ; arg(1, S, none) ; N1 mod 10 =:= 0 ),
                     Kids = [Kid|Others]
@@ -552,7 +294,7 @@ branch(Queue, Dive, Depth, G, S, End) :-
                 ;   enqueue(Kids, Rest, Queue1),
                     branch(Queue1, none, 0, G, S, End)
                 )
-            ;   % Modes agree everywhere yet repair missed the bound: keep the
+            ;   % Nothing left to settle yet no award at the bound: keep the
                 % honest bound rather than claim a proof.
                 branch(Rest, none, 0, G, S, End0),
                 ( End0 == done -> End = LB1 ; End is min(End0, LB1) )
@@ -561,15 +303,16 @@ branch(Queue, Dive, Depth, G, S, End) :-
         )
     ).
 
-least_bound([bb(Q,_,_,_)|_], LB, Least) :- !, Least is min(Q, LB).
+least_bound([bb(Q,_,_,_,_)|_], LB, Least) :- !, Least is min(Q, LB).
 least_bound([], LB, LB).
 
 %  Proving the last few millionths can take longer than everything before
 %  it. After a fair try, stop at a gap nobody would act on, and say so.
-close_enough(lim(_, Gap), st(U, _, _, N), LB) :-
-    Gap > 0, N > 100, U \== none, U - LB =< Gap*U.
+close_enough(inf, _, st(U, _, _, _, _), _) :- !, U \== none.
+close_enough(Gap, T0, st(U, _, _, _, _), LB) :-
+    Gap > 0, U \== none, U - LB =< Gap*U,
+    get_time(T), T - T0 > 2.
 
-late(lim(DL, _)) :- !, late(DL).
 late(inf) :- !, fail.
 late(DL) :- get_time(T), T >= DL.
 
@@ -580,52 +323,105 @@ insert_bb([H|T], K, Out) :-
     arg(1, H, A), arg(1, K, B),
     ( B =< A -> Out = [K,H|T] ; Out = [H|T1], insert_bb(T, K, T1) ).
 
-%! bound(+Blocks, +Cols, +Pi, +Ctx, +State, -Out)
-%  Column generation on one node.
-%    pruned | open(LB, Blocks, Mix, RowPrices, TimedOut)
-%  Mix = [W-Solution, ...]: the convex combination that attains the bound.
-bound(Blocks0, Cols0, Lam0, G, S, Out) :-
-    G = ctx(Rows, NC, _, _),
-    (   propagate(4, Blocks0, Rows, NC, Blocks)
-    ->  bound_(Blocks, Cols0, Lam0, G, S, Out)
-    ;   Out = pruned
+%% ------------------------------------------------------------------ %%
+%%  What follows from what is settled                                  %%
+%% ------------------------------------------------------------------ %%
+
+%! settle(+Blocks, +Switches, +Ctx, -Blocks1, -Switches1) is semidet.
+%  A supplier who is off has no entries; one with an entry that must be used
+%  is on; when as many are on as may be, the rest are off. A bundle with one
+%  entry out is out, and one with an entry in is in. Fails on a conflict.
+settle(Bs0, Sw0, G, Bs, Sw) :-
+    g_packs(G, GPacks), g_nc(G, GNc), g_max_on(G, GMaxOn),
+    bundles_agree(GPacks, Bs0, Bs1),
+    (   Sw0 == [] -> Bs = Bs1, Sw = []
+    ;   must_use(Bs1, GNc, Must, May),
+        maplist(switch_seen(Must, May), Sw0, Sw1),
+        limit_on(GMaxOn, Sw1, Sw2),
+        GNc = NC,
+        off_classes(Sw2, NC, Off),
+        ( close_off(Bs1, Off, May) -> close_blocks(Bs1, Off, Bs2) ; Bs2 = Bs1 ),
+        ( Bs2 == Bs1, Sw2 == Sw0 -> Bs = Bs2, Sw = Sw2 ; settle(Bs2, Sw2, G, Bs, Sw) )
     ).
-bound_(Blocks, Cols0, Lam0, G, S, Out) :-
-    G = ctx(Rows, NC, _, _),
-    maplist(row_bound, Rows, Bs),
-    (   usable_columns(Cols0, Blocks, Cols1), Cols1 = [_|_]
-    ->  true
-    ;   zeros(NC, Pi0),
-        ( evaluate(Blocks, Pi0, C0, Sol0)
-        ->  totals(Blocks, Sol0, NC, T0), row_activity(Rows, T0, A0),
-            Cols1 = [col(C0, A0, Sol0)]
-        ;   Cols1 = [] )
+
+must_use(Bs, NC, Must, May) :-
+    zeros(NC, Must), zeros(NC, May),
+    ( member(block(_,_,_,_,Es,_,_), Bs), member(e(J,_,Z,Ms,_,_,_,_), Es), Ms \== [],
+      nb_setarg(J, May, 1), Z == nz, nb_setarg(J, Must, 1), fail ; true ).
+
+switch_seen(Must, May, sw(Js,Lo0,Hi0,Lv), sw(Js,Lo,Hi,Lv)) :-
+    Lv = [lv(K,_,_,_)|_],
+    (   K == off, Lo0 =:= 0, member(J, Js), arg(J, Must, 1) -> Lo = 1 ; Lo = Lo0 ),
+    (   K == off, \+ ( member(J, Js), arg(J, May, 1) ) -> Hi = 0 ; Hi = Hi0 ),
+    Lo =< Hi.
+
+limit_on(inf, Sw, Sw) :- !.
+limit_on(Max, Sw0, Sw) :-
+    include(is_on, Sw0, On), length(On, N),
+    N =< Max,
+    ( N =:= Max -> maplist(others_off, Sw0, Sw) ; Sw = Sw0 ).
+is_on(sw(_,Lo,_,[lv(K,_,_,_)|_])) :- ( K == off -> Lo > 0 ; true ).
+others_off(W, W1) :- ( is_on(W) -> W1 = W ; W = sw(Js,_,_,Lv), W1 = sw(Js,0,0,Lv) ).
+
+off_classes(Sws, NC, Off) :-
+    zeros(NC, Off),
+    ( member(sw(Js,_,0,[lv(off,_,_,_)|_]), Sws), member(J, Js), nb_setarg(J, Off, 1), fail ; true ).
+close_off(_, Off, May) :- arg(J, Off, 1), arg(J, May, 1), !.
+
+close_blocks([], _, []).
+close_blocks([block(I,D,A,Z,Es0,Ne,H)|Bs], Off, [block(I,D,A,Z,Es,Ne,H)|Out]) :-
+    close_classes(Es0, Off, Es), close_blocks(Bs, Off, Out).
+close_classes([], _, []).
+close_classes([E|Es], Off, [E1|Out]) :-
+    arg(1, E, J),
+    ( arg(J, Off, 1) -> shut(E, E1) ; E1 = E ), close_classes(Es, Off, Out).
+shut(E, E1) :- arg(3, E, z), close_entry(E, E1).
+
+bundles_agree([], Bs, Bs) :- !.
+bundles_agree(Packs, Bs0, Bs) :-
+    A0 =.. [bs|Bs0],
+    findall(Bn, ( member(pack(_,Bns), Packs), member(Bn, Bns) ), All),
+    agree_rounds(All, A0, A), A =.. [_|Bs].
+agree_rounds(All, A0, A) :-
+    foldl(agree, All, A0, A1),
+    ( A1 == A0 -> A = A1 ; agree_rounds(All, A1, A) ).
+
+%  Works on any compound of blocks indexed by the numbers in at/3.
+agree(bundle(Ats), A0, A) :-
+    (   member(at(B,I,_), Ats), entry_at(A0, B, I, E), arg(4, E, [])
+    ->  set_bundle(out, Ats, A0, A)
+    ;   member(at(B,I,_), Ats), entry_at(A0, B, I, E), arg(3, E, nz)
+    ->  set_bundle(in, Ats, A0, A)
+    ;   A = A0
+    ).
+entry_at(A, B, I, E) :- arg(B, A, Bl), arg(5, Bl, Es), nth1(I, Es, E).
+
+set_bundle(_, [], A, A).
+set_bundle(How, [at(B,I,Rv)|Ats], A0, A) :-
+    arg(B, A0, Bl0),
+    Bl0 = block(Id,D,Mn,Mx,Es0,Ne,H),
+    put_entries(Es0, 1, How, I, Rv, Es),
+    (   Es == Es0 -> A1 = A0
+    ;   A0 =.. [Nm|L0], nth1(B, L0, _, Rest), nth1(B, L1, block(Id,D,Mn,Mx,Es,Ne,H), Rest), A1 =.. [Nm|L1]
     ),
-    (   Cols1 == []
-    ->  Out = pruned
-    ;   Cols1 = [First|More],
-        unit_scale(Blocks, Big),
-        price_grain(K),
-        maplist(scaled(K), Blocks, KBlocks),
-        lp_start(First, Bs, Big, LP0),
-        foldl(lp_add, More, LP0, LP1),
-        lp_solve(LP1, LP2),
-        (   Lam0 = [_|_]
-        ->  price_step(Lam0, Blocks, KBlocks, G, S, Bs, LP2, LP3, none, LBa)
-        ;   LP3 = LP2, LBa = none
-        ),
-        cg(200, Blocks, KBlocks, G, S, Bs, LP3, LBa, [], Out)
-    ).
+    set_bundle(How, Ats, A1, A).
+put_entries([], _, _, _, _, []).
+put_entries([E|Es], K, How, I, Rv, [E1|Out]) :-
+    (   K =:= I -> ( How == in -> arg(4, E, [_|_]), force_entry(E, E1) ; shut(E, E1) )
+    ;   How == in, memberchk(K, Rv) -> shut(E, E1)
+    ;   E1 = E
+    ),
+    K1 is K + 1, put_entries(Es, K1, How, I, Rv, Out).
 
 %! propagate(+Rounds, +Blocks, +Rows, +NC, -Blocks1) is semidet.
 %  Interval reasoning across the two families of constraints. A row leaves
 %  an entry at most what the other entries' minimums do not already use; a
 %  block needs from an entry at least what its best rivals cannot supply.
-%  Fails when the node has no solution.
+%  Only rows that count units take part. Fails when there is no solution.
 propagate(0, Bs, _, _, Bs) :- !.
 propagate(N, Bs0, Rows, NC, Bs) :-
     zeros(NC, Los),
-    ( member(block(_,_,_,_,Es,_), Bs0), member(e(J,_,_,_,Lo,_,_,_), Es), Lo > 0,
+    ( member(block(_,_,_,_,Es,_,_), Bs0), member(e(J,_,_,_,Lo,_,_,_), Es), Lo > 0,
       arg(J, Los, V), V1 is V + Lo, nb_setarg(J, Los, V1), fail ; true ),
     length(Rm, NC), maplist(=(inf), Rm), Room =.. [room|Rm],
     row_rooms(Rows, Los, Room),
@@ -635,7 +431,7 @@ propagate(N, Bs0, Rows, NC, Bs) :-
     ).
 
 row_rooms([], _, _).
-row_rooms([row(le,B,Cs)|Rs], Los, Room) :- !,
+row_rooms([row(_,le,B,_,Cs)|Rs], Los, Room) :- Cs \== none, !,
     sum_args(Cs, Los, 0, Used),
     Left is B - Used,
     Left >= 0,
@@ -644,13 +440,16 @@ row_rooms([row(le,B,Cs)|Rs], Los, Room) :- !,
     row_rooms(Rs, Los, Room).
 row_rooms([_|Rs], Los, Room) :- row_rooms(Rs, Los, Room).
 
+sum_args([], _, S, S).
+sum_args([C|Cs], T, S0, S) :- arg(C, T, V), S1 is S0 + V, sum_args(Cs, T, S1, S).
+
 narrow_blocks([], _, [], C, C).
 narrow_blocks([B0|Bs0], Room, [B|Bs], C0, C) :-
-    B0 = block(I,D,A,Z,Es0,Ne),
+    B0 = block(I,D,A,Z,Es0,Ne,H),
     roof(Es0, Room, D, Z, Need),
     narrow_entries(Es0, Room, Need, Es, same, C1),
     (   C1 == same -> B = B0, C2 = C0
-    ;   B = block(I,D,A,Z,Es,Ne), C2 = changed ),
+    ;   B = block(I,D,A,Z,Es,Ne,H), C2 = changed ),
     narrow_blocks(Bs0, Room, Bs, C2, C).
 
 most(e(J,_,_,_,Lo,Hi,_,_), Room, M) :-
@@ -696,621 +495,581 @@ narrow_entries([E|Es], Room, Need, [E1|Out], C0, C) :-
     ),
     narrow_entries(Es, Room, Need, Out, C1, C).
 
-%  Parent columns survive in a child only if still legal there.
-usable_columns([], _, []).
-usable_columns([C|Cs], Blocks, Out) :-
-    C = col(_,_,Sol),
-    (   legal_in(Blocks, Sol) -> Out = [C|Out1] ; Out = Out1 ),
-    usable_columns(Cs, Blocks, Out1).
-legal_in([], []).
-legal_in([block(_,_,_,_,Es,_)|Bs], [_-Xs|Ss]) :-
-    legal_block(Es, Xs), legal_in(Bs, Ss).
-legal_block([], []).
-legal_block([E|Es], [X|Xs]) :- entry_cost(E, X, _), legal_block(Es, Xs).
+%% ------------------------------------------------------------------ %%
+%%  Charges on rows                                                    %%
+%% ------------------------------------------------------------------ %%
 
-unit_scale(Blocks, Big) :-
-    findall(V, ( member(block(_,D,_,_,Es,_), Blocks),
-                 member(e(_,_,_,Ms,_,_,_,_), Es),
-                 member(m(_,_,P,F), Ms), V is abs(P) + abs(F) / max(1, D) ), Vs),
-    ( Vs == [] -> Big = 1.0 ; max_list(Vs, M), Big is 4.0 * M + 1.0 ).
+%! charged(+Rows, +Lam, +Factors, +Ctx, -Charge)
+%  Charge = ch(Alpha, Pi, Wait): what a coin of spend and a unit of each class
+%  cost once every row charges Lam, and what waiting a period is worth.
+charged(Rows, Lam, Fs, G, ch(Al, Pi, Wait)) :-
+    g_nc(G, GNc), g_grain(G, GGrain), g_unit(G, GUnit),
+    NC = GNc, Gr = GGrain,
+    Fs =.. [_|F0], maplist(times(Gr), F0, F1), Al =.. [al|F1],
+    zeros(NC, Pi),
+    add_charges(Rows, Lam, NC, Al, Pi),
+    Wait is Gr * GUnit.
+times(G, F, V) :- V is F*G.
 
-%  One pricing round at row prices Lam (floats): evaluate every block,
-%  record the proven bound, add the answer as a column.
-price_step(Lam, Blocks, KBlocks, G, S, Bs, LP0, LP, LB0, LB) :-
-    G = ctx(Rows, NC, _, _),
-    price_grain(K),
-    maplist(whole_price(K), Lam, ILam),
-    class_prices(Rows, ILam, NC, Pi),
-    evaluate(KBlocks, Pi, CostK, Sol),
-    dot(ILam, Bs, 0, LB_),
-    BoundK is CostK - LB_,
-    B is -((-BoundK) div K),                      % ceiling
-    ( LB0 == none -> LB = B ; LB is max(LB0, B) ),
-    totals(Blocks, Sol, NC, Tot),
-    row_activity(Rows, Tot, Act),
-    solution_cost(Blocks, Sol, C),
-    ( forall_row_ok(Rows, Tot) -> offer(S, C, Sol) ; true ),
-    lp_add(col(C, Act, Sol), LP0, LP1),
-    lp_solve(LP1, LP).
-
-scaled(K, block(I,D,A,Z,Es,N), block(I,D,A,Z,Es1,N)) :- scale_entries(Es, K, Es1).
-scale_entries([], _, []).
-scale_entries([e(J,T,Z,Ms,Lo,Hi,_,_)|Es], K, [E|Es1]) :-
-    (   Ms = [m(L,H,P,F)]
-    ->  P1 is P*K, F1 is F*K,
-        (   F =:= 0 -> E = e(J,T,Z,[m(L,H,P1,0)],Lo,Hi,P1,0)
-        ;   entry(J, T, Z, [m(L,H,P1,F1)], E, _)
-        )
-    ;   scale_modes(Ms, K, Ms1), entry(J, T, Z, Ms1, E, _)
-    ),
-    scale_entries(Es, K, Es1).
-scale_modes([], _, []).
-scale_modes([m(L,H,P,F)|Ms], K, [m(L,H,P1,F1)|Out]) :-
-    P1 is P*K, F1 is F*K, scale_modes(Ms, K, Out).
-
-class_prices(Rows, Lam, NC, Pi) :-
-    zeros(NC, Pi), class_prices_(Rows, Lam, Pi).
-class_prices_([], [], _).
-class_prices_([row(S,_,Cs)|Rs], [L|Ls], Pi) :-
+add_charges([], [], _, _, _).
+add_charges([row(_,S,_,Ws,_)|Rs], [L|Ls], NC, Al, Pi) :-
     ( S == le -> D = L ; D is -L ),
-    ( D =:= 0 -> true ; add_price(Cs, D, Pi) ),
-    class_prices_(Rs, Ls, Pi).
-add_price([], _, _).
-add_price([C|Cs], D, Pi) :-
-    arg(C, Pi, V), V1 is V + D, setarg(C, Pi, V1), add_price(Cs, D, Pi).
+    ( D =:= 0 -> true ; add_charge(Ws, D, NC, Al, Pi) ),
+    add_charges(Rs, Ls, NC, Al, Pi).
+add_charge([], _, _, _, _).
+add_charge([I-W|Ws], D, NC, Al, Pi) :-
+    (   I =< NC
+    ->  arg(I, Pi, V), V1 is V + D*W, setarg(I, Pi, V1)
+    ;   J is I - NC, arg(J, Al, V), V1 is V + D*W, setarg(J, Al, V1)
+    ),
+    add_charge(Ws, D, NC, Al, Pi).
 
-dot([], [], S, S).
-dot([A|As], [B|Bs], S0, S) :- S1 is S0 + A*B, dot(As, Bs, S1, S).
+charge_block(Ch, block(I,D,A,Z,Es0,Ne,H), block(I,D,A,Z,Es,Ne,0)) :-
+    charge_entries(Es0, Ch, H, Es).
+charge_entries([], _, _, []).
+charge_entries([E0|Es0], Ch, H, [E|Es]) :-
+    charge_entry(Ch, H, E0, E), charge_entries(Es0, Ch, H, Es).
+charge_entry(ch(Al,Pi,Wait), H, e(J,T,Z,Ms,Lo,Hi,_,_), E) :-
+    arg(J, Al, A), arg(J, Pi, P0),
+    ( H =:= 0 -> P1 = P0 ; P1 is P0 - Wait*H*T ),
+    (   Ms = [m(L,H1,P,0)]
+    ->  Q is A*P + P1, E = e(J,T,Z,[m(L,H1,Q,0)],Lo,Hi,Q,0)
+    ;   charge_modes(Ms, A, P1, Ms1),
+        entry(J, T, Z, Ms1, E, _)
+    ).
+charge_modes([], _, _, []).
+charge_modes([m(L,H,P,F)|Ms], A, P1, [m(L,H,Q,G)|Out]) :-
+    Q is A*P + P1, G is A*F, charge_modes(Ms, A, P1, Out).
 
-cg(N, Blocks, KBlocks, G, S, Bs, LP0, LB0, Seen, Out) :-
-    G = ctx(_, _, DL, Ceil),
-    upper(S, U),
-    lp_prices(LP0, Lam),
-    price_grain(K),
-    maplist(whole_price(K), Lam, Key),
-    (   LB0 \== none, geq(LB0, U) -> Out = pruned
-    ;   LB0 \== none, LB0 > Ceil -> Out = pruned          % proven infeasible
-    ;   ( late(DL), LB0 \== none ; N =:= 0 )
-    ->  finish(Blocks, KBlocks, G, S, LP0, LB0, Lam, true, Out)
-    ;   memberchk(Key, Seen)
-    ->  (   lp_short(LP0), LB0 =< Ceil, lp_dearer(LP0, LP1)
-        ->  cg(N, Blocks, KBlocks, G, S, Bs, LP1, LB0, [], Out)
-        ;   finish(Blocks, KBlocks, G, S, LP0, LB0, Lam, false, Out)
+%! evaluate(+ChargedBlocks, +Ctx, -LB, -Sol) is semidet.
+%  Every block at its cheapest, packs together. LB is proven; Sol attains it
+%  unless a pack was too hard to finish.
+evaluate(CBs, G, LB, Sol) :-
+    g_in_pack(G, GInPack), g_packs(G, GPacks),
+    F = GInPack,
+    (   F == none
+    ->  free_blocks(CBs, 0, LB, Sol)
+    ;   free_blocks(CBs, 1, F, 0, LB0, Sol, Vars),
+        CA =.. [bs|CBs], VA =.. [v|Vars],
+        solve_packs(GPacks, CA, VA, LB0, LB)
+    ).
+free_blocks([], C, C, []).
+free_blocks([B|Bs], C0, C, [Id-Xs|Sol]) :-
+    arg(1, B, Id),
+    block_min(B, CB, Xs), !,
+    C1 is C0 + CB,
+    free_blocks(Bs, C1, C, Sol).
+free_blocks([], _, _, C, C, [], []).
+free_blocks([B|Bs], I, F, C0, C, [Id-Xs|Sol], [Xs|Vs]) :-
+    arg(1, B, Id),
+    ( arg(I, F, 1) -> C1 = C0 ; block_min(B, CB, Xs), !, C1 is C0 + CB ),
+    I1 is I + 1,
+    free_blocks(Bs, I1, F, C1, C, Sol, Vs).
+
+%% ------------------------------------------------------------------ %%
+%%  Packs                                                              %%
+%% ------------------------------------------------------------------ %%
+
+solve_packs([], _, _, C, C).
+solve_packs([pack(Is,Bns)|Ps], CA, VA, C0, C) :-
+    pack_min(Is, Bns, CA, LB, Xss), !,
+    maplist(give(VA), Is, Xss),
+    C1 is C0 + LB,
+    solve_packs(Ps, CA, VA, C1, C).
+give(VA, I, Xs) :- arg(I, VA, Xs).
+
+%! pack_min(+Indexes, +Bundles, +Blocks, -LB, -Xss) is semidet.
+%  Depth-first over which bundles to take. The relaxed answer lets every
+%  bundle price stand alone. After a set number of nodes the rest of the tree
+%  counts at its bound, so a hard pack gives a weaker bound, never a wrong one.
+pack_min(Is, Bns, CA, LB, Xss) :-
+    findall(I-B, ( member(I, Is), arg(I, CA, B) ), IB),
+    list_to_assoc([], E0),
+    foldl(solve_member, IB, 0-E0, LB0-St0),
+    B = best(inf, none, inf, 0),                 % cost, state, open bound, nodes
+    pack_search(Bns, St0, LB0, B),
+    B = best(U, St1, Left, _),
+    (   U == inf
+    ->  Left \== inf, LB = Left, St = St0        % none finished: only a bound
+    ;   St = St1, LB is min(U, Left) ),
+    maplist(member_xs(St), Is, Xss).
+solve_member(I-B, C0-A0, C-A) :-
+    block_min(B, CB, Xs), !, C is C0 + CB, put_assoc(I, A0, m(B,CB,Xs), A).
+member_xs(St, I, Xs) :- get_assoc(I, St, m(_,_,Xs)).
+
+pack_budget(300).
+
+pack_search(Bns, St, LB, Best) :-
+    Best = best(U, _, Left, N),
+    (   geq(LB, U) -> true
+    ;   conflict(Bns, St, 0, none, Pick), Pick \== none
+    ->  (   pack_budget(Max), N >= Max
+        ->  ( Left == inf -> nb_setarg(3, Best, LB) ; L1 is min(Left, LB), nb_setarg(3, Best, L1) )
+        ;   N1 is N + 1, nb_setarg(4, Best, N1),
+            findall(L-S, ( member(How, [in,out]), pack_step(How, Pick, Bns, St, LB, L, S) ), Kids0),
+            keysort(Kids0, Kids),
+            forall(member(L-S, Kids), pack_search(Bns, S, L, Best))
         )
-    ;   price_step(Lam, Blocks, KBlocks, G, S, Bs, LP0, LP1, LB0, LB1),
-        N1 is N - 1,
-        lp_value(LP1, V),
-        (   LB1 >= V - 0.5e-9*abs(V) - 0.999, \+ lp_short(LP1)
-        ->  lp_prices(LP1, Lam1),
-            finish(Blocks, KBlocks, G, S, LP1, LB1, Lam1, false, Out)
-        ;   cg(N1, Blocks, KBlocks, G, S, Bs, LP1, LB1, [Key|Seen], Out)
-        )
+    ;   nb_setarg(1, Best, LB), nb_setarg(2, Best, St)
     ).
 
-%  Node converged: build awards from the mix, then shrink the node.
-finish(Blocks, KBlocks, G, S, LP, LB, Lam, Timed0, Out) :-
-    lp_mix(LP, Mix),
-    round_mix(Blocks, Mix, G, S),
-    upper(S, U),
-    (   geq(LB, U) -> Out = pruned
-    ;   ( U == inf -> Blocks1 = Blocks
-        ; tighten(Blocks, KBlocks, Lam, U, G, Blocks1) )
-    ->  Out = open(LB, Blocks1, Mix, Lam, Timed0)
-    ;   Out = pruned
+%  The bundle that breaks its terms with the most at stake.
+conflict([], _, _, P, P).
+conflict([Bn|Bns], St, W0, P0, P) :-
+    Bn = bundle(Ats),
+    bundle_use(Ats, St, 0, Used, 0, Idle, 0, Clash, 0, W),
+    (   Used > 0, ( Idle > 0 ; Clash > 0 ), W >= W0
+    ->  conflict(Bns, St, W, Bn, P)
+    ;   conflict(Bns, St, W0, P0, P)
     ).
+bundle_use([], _, U, U, I, I, C, C, W, W).
+bundle_use([at(B,E,Rv)|Ats], St, U0, U, I0, I, C0, C, W0, W) :-
+    get_assoc(B, St, m(_,Cost,Xs)),
+    nth1(E, Xs, X),
+    (   X > 0
+    ->  U1 is U0 + 1, I1 = I0, W1 is W0 + abs(Cost),
+        ( member(R, Rv), nth1(R, Xs, Y), Y > 0 -> C1 is C0 + 1 ; C1 = C0 )
+    ;   I1 is I0 + 1, U1 = U0, C1 = C0, W1 = W0
+    ),
+    bundle_use(Ats, St, U1, U, I1, I, C1, C, W1, W).
+
+pack_step(How, bundle(Ats), Bns, St0, LB0, LB, St) :-
+    in_out(How, Ats, St0, St1, [], Ch1),
+    spread_out(Bns, St1, St2, Ch1, Ch2),
+    sort(Ch2, Ch),
+    resolve(Ch, St2, LB0, LB, St).
+
+%  Change the entries, note which blocks changed, and let every bundle that
+%  lost an entry go too.
+in_out(_, [], St, St, Ch, Ch).
+in_out(How, [at(B,I,Rv)|Ats], St0, St, Ch0, Ch) :-
+    get_assoc(B, St0, m(Bl,C,Xs)),
+    Bl = block(Id,D,Mn,Mx,Es0,Ne,H),
+    put_entries(Es0, 1, How, I, Rv, Es),
+    (   Es == Es0 -> St1 = St0, Ch1 = Ch0
+    ;   put_assoc(B, St0, m(block(Id,D,Mn,Mx,Es,Ne,H),C,Xs), St1), Ch1 = [B|Ch0] ),
+    in_out(How, Ats, St1, St, Ch1, Ch).
+spread_out(Bns, St0, St, Ch0, Ch) :-
+    (   member(bundle(Ats), Bns), member(at(B,I,_), Ats), state_entry(St0, B, I, E), arg(4, E, []),
+        member(at(B2,I2,_), Ats), state_entry(St0, B2, I2, E2), \+ arg(4, E2, [])
+    ->  in_out(out, Ats, St0, St1, Ch0, Ch1),
+        spread_out(Bns, St1, St, Ch1, Ch)
+    ;   St = St0, Ch = Ch0
+    ).
+state_entry(St, B, I, E) :- get_assoc(B, St, m(block(_,_,_,_,Es,_,_),_,_)), nth1(I, Es, E).
+
+resolve([], St, LB, LB, St).
+resolve([B|Bs], St0, LB0, LB, St) :-
+    get_assoc(B, St0, m(Bl,C0,_)),
+    block_min(Bl, C, Xs), !,
+    LB1 is LB0 - C0 + C,
+    put_assoc(B, St0, m(Bl,C,Xs), St1),
+    resolve(Bs, St1, LB1, LB, St).
 
 %% ------------------------------------------------------------------ %%
-%%  Restricted master LP (floats; it only proposes prices)             %%
-%% ------------------------------------------------------------------ %%
-%
-%  min sum(W*Cost)  st  sum(W) = 1,  sum(W*Act) + slack - short = Bound.
-%  `short` costs Big per unit, so prices are capped at Big until proven
-%  too small. Revised simplex with an explicit inverse; the basis is one
-%  larger than the number of rows, which is small.
-%
-%  lp(Big, Bounds, Columns, Basis)
-%  Basis = [b(Var, CostB, Value, InverseRow), ...]
-
-lp_start(col(C,A,Sol), Bs, Big, lp(Big, Bs, [v(1,C1,[1.0|AF],Sol)], [b(1,C1,1.0,[1.0|Zs])|Rest])) :-
-    C1 is float(C),
-    maplist(to_float, A, AF),
-    maplist(zero, Bs, Zs),
-    start_rows(AF, Bs, 1, Zs, Big, Rest).
-
-start_rows([], [], _, _, _, []).
-start_rows([A|As], [B|Bs], K, Zs, Big, [Row|Rows]) :-
-    V is B - A,
-    (   V >= 0
-    ->  MA is -A, unit(Zs, K, 1.0, U), Row = b(slack(K), 0.0, V, [MA|U])
-    ;   V1 is -V, unit(Zs, K, -1.0, U), Row = b(short(K), Big, V1, [A|U])
-    ),
-    K1 is K + 1,
-    start_rows(As, Bs, K1, Zs, Big, Rows).
-
-unit([], _, _, []).
-unit([_|Zs], K, V, [X|Xs]) :-
-    ( K =:= 1 -> X = V ; X = 0.0 ), K1 is K - 1, unit(Zs, K1, V, Xs).
-
-lp_add(col(C,A,Sol), lp(Big,Bs,Vs,Ba), lp(Big,Bs,[v(N,C1,[1.0|AF],Sol)|Vs],Ba)) :-
-    Vs = [v(N0,_,_,_)|_], N is N0 + 1,
-    C1 is float(C),
-    maplist(to_float, A, AF).
-
-lp_solve(LP0, LP) :- lp_solve(400, LP0, LP).
-lp_solve(0, LP, LP) :- !.
-lp_solve(N, LP0, LP) :-
-    LP0 = lp(Big, Bs, Vs, Ba),
-    duals(Ba, Y),
-    (   entering(LP0, Y, Var, CostV, ColV),
-        maplist(b_times(ColV), Ba, Dir),
-        ratio(Ba, Dir, 1, inf, none, R), R \== none
-    ->  pivot(Ba, Dir, R, Var, CostV, Ba1),
-        N1 is N - 1,
-        lp_solve(N1, lp(Big,Bs,Vs,Ba1), LP)
-    ;   LP = LP0
-    ).
-
-duals([b(_,C,_,R)|Bs], Y) :- scale_row(R, C, Y0), duals(Bs, Y0, Y).
-duals([], Y, Y).
-duals([b(_,C,_,R)|Bs], Y0, Y) :-
-    ( C =:= 0.0 -> Y1 = Y0 ; axpy(R, C, Y0, Y1) ), duals(Bs, Y1, Y).
-
-scale_row([], _, []).
-scale_row([A|As], C, [B|Bs]) :- B is A*C, scale_row(As, C, Bs).
-axpy([], _, [], []).
-axpy([A|As], C, [B|Bs], [D|Ds]) :- D is A*C + B, axpy(As, C, Bs, Ds).
-
-entering(lp(Big,_,Vs,_), [Y0|Ys], Var, Cost, Col) :-
-    length(Ys, K),
-    dearest(Vs, [Y0|Ys], 0.0, none, D1, V1),
-    unit_entering(Ys, 1, Big, D1, V1, _, V),
-    (   V = v(N,Cost,Col,_) -> Var = N
-    ;   V = slack(I) -> Var = V, Cost = 0.0, length(Z, K), maplist(=(0.0), Z),
-        unit(Z, I, 1.0, U), Col = [0.0|U]
-    ;   V = short(I) -> Var = V, Cost = Big, length(Z, K), maplist(=(0.0), Z),
-        unit(Z, I, -1.0, U), Col = [0.0|U]
-    ).
-
-dearest([], _, D, V, D, V).
-dearest([V|Vs], Y, D0, B0, D, B) :-
-    V = v(_,C,Col,_),
-    dot(Col, Y, 0.0, Z),
-    R is C - Z,
-    (   R < D0, R < -1.0e-9*(abs(C) + 1.0)
-    ->  dearest(Vs, Y, R, V, D, B)
-    ;   dearest(Vs, Y, D0, B0, D, B)
-    ).
-
-unit_entering([], _, _, D, V, D, V).
-unit_entering([Y|Ys], I, Big, D0, V0, D, V) :-
-    Rs is -Y, Rt is Big + Y,
-    Tol is -1.0e-9*Big,
-    (   Rs < D0, Rs < Tol, V0 \= v(_,_,_,_) -> D1 = Rs, V1 = slack(I)
-    ;   Rt < D0, Rt < Tol, V0 \= v(_,_,_,_) -> D1 = Rt, V1 = short(I)
-    ;   D1 = D0, V1 = V0
-    ),
-    I1 is I + 1,
-    unit_entering(Ys, I1, Big, D1, V1, D, V).
-
-b_times(Col, b(_,_,_,Row), V) :- dot(Row, Col, 0.0, V).
-
-ratio([], [], _, _, R, R).
-ratio([b(_,_,X,_)|Bs], [D|Ds], I, T0, R0, R) :-
-    I1 is I + 1,
-    (   D > 1.0e-9, T is max(0.0, X) / D, ( T0 == inf -> true ; T < T0 )
-    ->  ratio(Bs, Ds, I1, T, I, R)
-    ;   ratio(Bs, Ds, I1, T0, R0, R)
-    ).
-
-pivot(Ba, Dir, R, Var, Cost, Ba1) :-
-    nth1(R, Ba, b(_,_,XR,RowR)), nth1(R, Dir, DR),
-    Inv is 1.0/DR,
-    scale_row(RowR, Inv, New), XN is XR*Inv,
-    pivot_rows(Ba, Dir, 1, R, New, XN, b(Var,Cost,XN,New), Ba1).
-pivot_rows([], [], _, _, _, _, _, []).
-pivot_rows([b(V,C,X,Row)|Bs], [D|Ds], I, R, New, XN, BN, [B|Out]) :-
-    (   I =:= R -> B = BN
-    ;   D =:= 0.0 -> B = b(V,C,X,Row)
-    ;   M is -D, axpy(New, M, Row, Row1), X1 is X - D*XN, B = b(V,C,X1,Row1)
-    ),
-    I1 is I + 1,
-    pivot_rows(Bs, Ds, I1, R, New, XN, BN, Out).
-
-lp_prices(lp(_,_,_,Ba), Lam) :-
-    duals(Ba, [_|Ys]), maplist(dual_price, Ys, Lam).
-lp_value(lp(_,_,_,Ba), V) :- lp_value(Ba, 0.0, V).
-lp_value([], V, V).
-lp_value([b(_,C,X,_)|Bs], V0, V) :- V1 is V0 + C*X, lp_value(Bs, V1, V).
-lp_short(lp(_,_,_,Ba)) :- member(b(short(_),_,X,_), Ba), X > 1.0e-6, !.
-lp_dearer(lp(Big,Bs,Vs,Ba), LP) :-
-    Big1 is Big*32.0, Big1 < 1.0e60,
-    maplist(raise_short(Big1), Ba, Ba1),
-    lp_solve(lp(Big1,Bs,Vs,Ba1), LP).
-lp_mix(lp(_,_,Vs,Ba), Mix) :-
-    findall(W-Sol, ( member(b(N,_,W,_), Ba), integer(N), W > 1.0e-9,
-                     memberchk(v(N,_,_,Sol), Vs) ), Mix0),
-    keysort(Mix0, Mix1), reverse(Mix1, Mix).
-
-%% ------------------------------------------------------------------ %%
-%%  From a mix to an award                                             %%
+%%  The bound of one node                                              %%
 %% ------------------------------------------------------------------ %%
 
-round_mix(Blocks, Mix, G, S) :-
-    G = ctx(Rows, NC, DL, _),
-    pairs_values(Mix, Sols0),
-    ( length(Sols0, NS), NS > 4 -> length(Sols, 4), append(Sols, _, Sols0) ; Sols = Sols0 ),
-    forall(( nth1(I, Sols, Start), \+ ( I > 1, late(DL) ) ),
-           ( select(Start, Sols, Others) ->
-             blend(Blocks, Start, Others, Rows, NC, Sol1),
-             ( repair(Blocks, Sol1, Rows, NC, DL, Sol2)
-             ->  solution_cost(Blocks, Sol2, C), offer(S, C, Sol2)
-             ;   true ) )).
-
-%  Walk the blocks; where another solution in the mix would bring violated
-%  rows closer to their limit without breaking others, take it.
-blend(Blocks, Start, Others, Rows, NC, Sol) :-
-    totals(Blocks, Start, NC, Tot),
-    row_excess(Rows, Tot, 0, V0),
-    transpose_sols(Start, Others, Alts),
-    blend_(Blocks, Alts, Rows, Tot, V0, Sol).
-
-transpose_sols([], _, []).
-transpose_sols([S|Ss], Os, [S-Hs|Out]) :-
-    heads(Os, Hs, Ts), transpose_sols(Ss, Ts, Out).
-heads([], [], []).
-heads([[H|T]|Os], [H|Hs], [T|Ts]) :- heads(Os, Hs, Ts).
-
-blend_([], [], _, _, _, []).
-blend_([B|Bs], [(Id-Xs)-Alts|As], Rows, Tot, V0, [Id-Ys|Sol]) :-
-    (   V0 > 0, B = block(_,_,_,_,Es,_),
-        member(_-Zs, Alts), Zs \== Xs,
-        swap_totals(Es, Xs, Zs, Tot, Tot1),
-        row_excess(Rows, Tot1, 0, V1), V1 < V0
-    ->  Ys = Zs, Tot2 = Tot1, V2 = V1
-    ;   Ys = Xs, Tot2 = Tot, V2 = V0
-    ),
-    blend_(Bs, As, Rows, Tot2, V2, Sol).
-
-swap_totals(Es, Xs, Zs, Tot, Tot1) :- duplicate_term(Tot, Tot1), swap_(Es, Xs, Zs, Tot1).
-swap_([], [], [], _).
-swap_([E|Es], [X|Xs], [Z|Zs], T) :-
-    ( X =:= Z -> true ; arg(1,E,J), arg(J,T,V), V1 is V+Z-X, setarg(J,T,V1) ),
-    swap_(Es, Xs, Zs, T).
-
-row_excess([], _, V, V).
-row_excess([row(S,B,Cs)|Rs], Tot, V0, V) :-
-    sum_args(Cs, Tot, 0, A),
-    ( S == le -> E is max(0, A-B) ; E is max(0, B-A) ),
-    V1 is V0 + E, row_excess(Rs, Tot, V1, V).
-
-%! repair(+Blocks, +Sol0, +Rows, +NC, +DL, -Sol) is semidet.
-%
-%  Keep every entry in the mode it is in and move units between entries of
-%  the same block: first until no row is violated, then while it saves
-%  money. Each move is a shortest path, so with modes fixed the result is
-%  the network-flow optimum.
-%
-%  flex(Block, [f(Class,Period,X,Lo,Hi,Price), ...]) lives in a mutable
-%  compound so that moves are cheap; everything is undone on backtracking.
-repair(Blocks, Sol0, Rows, NC, DL, Sol) :-
-    totals(Blocks, Sol0, NC, Tot),
-    flex_blocks(Blocks, Sol0, Flex0),
-    Arr =.. [fx|Flex0],
-    repair_loop(4000, Arr, Rows, NC, DL, Tot),
-    Arr =.. [_|Flex1],
-    rebuild(Blocks, Sol0, Flex1, Sol).
-
-flex_blocks([], [], []).
-flex_blocks([block(_,D,_,NMax,Es,Ne)|Bs], [_-Xs|Ss], [flex(Fs,Ne,D)|Out]) :-
-    ( NMax >= 1000 -> May = true ; May = false ),
-    flex_entries(Es, Xs, May, Fs),
-    flex_blocks(Bs, Ss, Out).
-flex_entries([], [], _, []).
-flex_entries([E|Es], [X|Xs], May, [f(J,T,X,Lo,Hi,P)|Fs]) :-
-    E = e(J,T,_,Ms,_,_,_,_),
-    ( X =:= 0
-    -> Lo = 0, ( May == true, Ms = [m(1,Hi,P,0)|_] -> true ; Hi = 0, P = 0 )
-    ; mode_of(Ms, X, inf, _, Lo, Hi, P) ),
-    flex_entries(Es, Xs, May, Fs).
-
-mode_of(Ms, X, _, _, Lo, Hi, P) :-
-    findall(C-m(L,H,P1), ( member(m(L,H,P1,F), Ms), X >= L, X =< H, C is P1*X+F ), Cs),
-    keysort(Cs, [_-m(Lo,Hi,P)|_]).
-
-rebuild([], [], [], []).
-rebuild([_|Bs], [Id-_|Ss], [flex(Fs,_,_)|Fl], [Id-Ys|Out]) :-
-    maplist(arg(3), Fs, Ys), rebuild(Bs, Ss, Fl, Out).
-
-repair_loop(0, _, _, _, _, _) :- !, fail.
-repair_loop(N, Arr, Rows, NC, DL, Tot) :-
-    rows_room(Rows, Tot, Room),
-    (   violated(Room, V)
-    ->  Goal = fix(V)
-    ;   Goal = save
-    ),
-    (   Goal == save, late(DL) -> true
-    ;   exchange_costs(Arr, NC, Ex),
-        path(Goal, Rows, Room, NC, Ex, Path, Amount0)
-    ->  path_amount(Path, Ex, Amount0, Amount),
-        Amount > 0,
-        apply_path(Path, Ex, Amount, Arr, Tot),
-        N1 is N - 1,
-        repair_loop(N1, Arr, Rows, NC, DL, Tot)
-    ;   Goal == save
-    ).
-
-rows_room([], _, []).
-rows_room([row(S,B,Cs)|Rs], Tot, [R|Out]) :-
-    sum_args(Cs, Tot, 0, A),
-    ( S == le -> R is B - A ; R is A - B ),
-    rows_room(Rs, Tot, Out).
-violated(Room, V) :- nth1(V, Room, R), R < 0, !.
-
-%  Ex: NC x NC table; cell (A,B) = c(Cost, Room, Block, IA, IB), the
-%  cheapest single-block move of a unit out of class A into class B.
-exchange_costs(Arr, NC, Ex) :-
-    Size is NC*NC,
-    length(L, Size), maplist(=(none), L), Ex =.. [ex|L],
-    functor(Arr, _, NB),
-    exchange_blocks(1, NB, Arr, NC, Ex).
-exchange_blocks(I, NB, _, _, _) :- I > NB, !.
-exchange_blocks(I, NB, Arr, NC, Ex) :-
-    arg(I, Arr, flex(Fs,Ne,_)),
-    givers(Fs, 1, Gs),
-    ( Gs == [] -> true
-    ; takers(Fs, 1, Ts), pair_up(Gs, Ts, Ne, Fs, I, NC, Ex) ),
-    I1 is I + 1,
-    exchange_blocks(I1, NB, Arr, NC, Ex).
-givers([], _, []).
-givers([f(J,T,X,Lo,_,P)|Fs], I, Out) :-
-    ( X > Lo -> R is X-Lo, Out = [g(J,T,R,P,I)|O1] ; Out = O1 ),
-    I1 is I+1, givers(Fs, I1, O1).
-takers([], _, []).
-takers([f(J,T,X,_,Hi,P)|Fs], I, Out) :-
-    ( X < Hi -> R is Hi-X, Out = [g(J,T,R,P,I)|O1] ; Out = O1 ),
-    I1 is I+1, takers(Fs, I1, O1).
-pair_up([], _, _, _, _, _, _).
-pair_up([G|Gs], Ts, Ne, Fs, I, NC, Ex) :-
-    pair_one(Ts, G, Ne, Fs, I, NC, Ex), pair_up(Gs, Ts, Ne, Fs, I, NC, Ex).
-pair_one([], _, _, _, _, _, _).
-pair_one([g(J2,T2,R2,P2,I2)|Ts], G, Ne, Fs, I, NC, Ex) :-
-    G = g(J1,T1,R1,P1,I1),
-    (   I1 =:= I2 -> true
-    ;   C is P2 - P1,
-        Cell is (J1-1)*NC + J2,
-        arg(Cell, Ex, Old),
-        (   ( Old == none -> true ; arg(1, Old, C0), C < C0 ),
-            R0 is min(R1, R2),
-            ( Ne == [] -> R = R0 ; nested_move(Ne, Fs, T1, T2, R0, R), R > 0 )
-        ->  setarg(Cell, Ex, c(C,R,I,I1,I2))
-        ;   true
-        )
-    ),
-    pair_one(Ts, G, Ne, Fs, I, NC, Ex).
-
-nested_move([], _, _, _, R, R).
-nested_move([T-Max|Ns], Fs, T1, T2, R0, R) :-
-    (   T2 > T, T1 =< T
-    ->  later_x(Fs, T, 0, U), R1 is min(R0, Max-U)
-    ;   R1 = R0
-    ),
-    nested_move(Ns, Fs, T1, T2, R1, R).
-later_x([], _, U, U).
-later_x([f(_,T1,X,_,_,_)|Fs], T, U0, U) :-
-    ( T1 > T -> U1 is U0+X ; U1 = U0 ), later_x(Fs, T, U1, U).
-
-%! path(+Goal, +Rows, +Room, +NC, +Ex, -Path, -Amount) is semidet.
-%
-%  Bellman-Ford over classes. hold(C): a unit must leave C. got(C): a unit
-%  has arrived in C. Exchanges go hold->got; a connector got(B)->hold(B2)
-%  passes the unit on inside rows that contain both.
-%  Path = [A-B, ...] exchanges in order.
-path(Goal, Rows, Room, NC, Ex, Path, Amount) :-
-    numlist(1, NC, Cs),
-    row_table(Rows, Room, RT),
-    findall(C, ( member(C, Cs), source(Goal, C, RT) ), Srcs),
-    Srcs \== [],
-    findall(C, ( member(C, Cs), sink(Goal, C, RT) ), Snks),
-    Snks \== [],
-    findall(B-B2, ( member(B, Cs), member(B2, Cs), B \== B2, connects(B, B2, RT) ), Conns),
-    findall(A-B-Cost, ( member(A, Cs), member(B, Cs), A \== B,
-                        Cell is (A-1)*NC+B, arg(Cell, Ex, X), X \== none,
-                        arg(1, X, Cost) ), Arcs),
-    length(DH, NC), maplist(=(none), DH), Hold =.. [h|DH],
-    length(DG, NC), maplist(=(none), DG), Got =.. [g|DG],
-    forall_set(Srcs, Hold),
-    Rounds is NC + 1,
-    relax_rounds(Rounds, Arcs, Conns, Hold, Got),
-    findall(D-C, ( member(C, Snks), arg(C, Got, d(D,_)) ), Ds0),
-    keysort(Ds0, [Best-End|_]),
-    ( Goal == save -> Best < 0 ; true ),
-    walk_back(End, Hold, Got, [], [], Start, Path),
-    goal_amount(Goal, Start, End, Path, RT, Amount).
-
-forall_set([], _).
-forall_set([C|Cs], H) :- setarg(C, H, d(0, start)), forall_set(Cs, H).
-
-row_table([], [], []).
-row_table([row(S,_,Cs)|Rs], [R|Rm], [rt(S,R,Cs)|Out]) :- row_table(Rs, Rm, Out).
-
-may_gain(C, RT) :- \+ ( member(rt(le,R,Cs), RT), R =< 0, memberchk(C, Cs) ).
-may_lose(C, RT) :- \+ ( member(rt(ge,R,Cs), RT), R =< 0, memberchk(C, Cs) ).
-
-source(save, C, RT) :- may_lose(C, RT).
-source(fix(V), C, RT) :-
-    nth1(V, RT, rt(S,_,Cs)),
-    ( S == le -> memberchk(C, Cs) ; \+ memberchk(C, Cs) ),
-    may_lose(C, RT).
-sink(save, C, RT) :- may_gain(C, RT).
-sink(fix(V), C, RT) :-
-    nth1(V, RT, rt(S,_,Cs)),
-    ( S == le -> \+ memberchk(C, Cs) ; memberchk(C, Cs) ),
-    may_gain(C, RT).
-connects(B, B2, RT) :-
-    \+ ( member(rt(le,R,Cs), RT), R =< 0, memberchk(B, Cs), \+ memberchk(B2, Cs) ),
-    \+ ( member(rt(ge,R,Cs), RT), R =< 0, memberchk(B2, Cs), \+ memberchk(B, Cs) ),
-    member(rt(_,R0,Cs0), RT), R0 =< 0, memberchk(B, Cs0), memberchk(B2, Cs0), !.
-
-relax_rounds(0, _, _, _, _) :- !.
-relax_rounds(N, Arcs, Conns, Hold, Got) :-
-    F = changed(false),
-    ( member(A-B-C, Arcs), arg(A, Hold, d(D,_)), D1 is D+C,
-      arg(B, Got, O), ( O == none -> true ; O = d(D0,_), D1 < D0 ),
-      nb_setarg(B, Got, d(D1,A)), nb_setarg(1, F, true), fail ; true ),
-    ( arg(B, Got, d(D,_)), arg(B, Hold, O), ( O == none -> true ; O = d(D0,_), D < D0 ),
-      nb_setarg(B, Hold, d(D,B)), nb_setarg(1, F, true), fail ; true ),
-    ( member(B-B2, Conns), arg(B, Got, d(D,_)),
-      arg(B2, Hold, O), ( O == none -> true ; O = d(D0,_), D < D0 ),
-      nb_setarg(B2, Hold, d(D,B)), nb_setarg(1, F, true), fail ; true ),
-    ( F = changed(true) -> N1 is N-1, relax_rounds(N1, Arcs, Conns, Hold, Got) ; true ).
-
-walk_back(B, Hold, Got, Seen, P0, Start, Path) :-
-    \+ memberchk(B, Seen),
-    arg(B, Got, d(_,A)),
-    P1 = [A-B|P0],
-    arg(A, Hold, d(_,From)),
-    ( From == start -> Start = A, Path = P1
-    ; walk_back(From, Hold, Got, [B|Seen], P1, Start, Path) ).
-
-%  How far the rows let this path go. Each exchange can also touch rows in
-%  passing, so bound by every row any step enters or leaves.
-goal_amount(Goal, _, _, Path, RT, Amount) :-
-    ( Goal = fix(V) -> nth1(V, RT, rt(_,R,_)), A0 is -R ; A0 = inf ),
-    row_limits(RT, Path, A0, Amount).
-row_limits([], _, A, A).
-row_limits([rt(S,R,Cs)|RT], Path, A0, A) :-
-    net(Path, Cs, 0, N),
-    (   S == le, N > 0, R >= 0 -> L is R // N, A1 = L
-    ;   S == ge, N < 0, R >= 0 -> L is R // (-N), A1 = L
-    ;   A1 = inf
-    ),
-    ( A1 == inf -> A2 = A0 ; A0 == inf -> A2 = A1 ; A2 is min(A0, A1) ),
-    row_limits(RT, Path, A2, A).
-net([], _, N, N).
-net([A-B|P], Cs, N0, N) :-
-    ( memberchk(A, Cs) -> N1 is N0-1 ; N1 = N0 ),
-    ( memberchk(B, Cs) -> N2 is N1+1 ; N2 = N1 ),
-    net(P, Cs, N2, N).
-
-path_amount([], _, A, A).
-path_amount([A-B|P], Ex, M0, M) :-
-    cell(A, B, Ex, c(_,R,_,_,_)),
-    ( M0 == inf -> M1 = R ; M1 is min(M0, R) ),
-    path_amount(P, Ex, M1, M).
-cell(A, B, Ex, C) :-
-    functor(Ex, _, S), NC is round(sqrt(S)), I is (A-1)*NC+B, arg(I, Ex, C).
-
-%  Two steps may use the same block; apply one at a time and stop short if
-%  an earlier step used up the room.
-apply_path([], _, _, _, _).
-apply_path(Path, Ex, Amount, Arr, Tot) :-
-    path_blocks(Path, Ex, Bl), sort(Bl, Bs), length(Bl, L1), length(Bs, L2),
-    ( L1 =:= L2 -> Am = Amount ; Am = 1 ),
-    apply_steps(Path, Ex, Am, Arr, Tot).
-path_blocks([], _, []).
-path_blocks([A-B|P], Ex, [I|Is]) :- cell(A, B, Ex, c(_,_,I,_,_)), path_blocks(P, Ex, Is).
-apply_steps([], _, _, _, _).
-apply_steps([A-B|P], Ex, Am, Arr, Tot) :-
-    cell(A, B, Ex, c(_,_,I,IA,IB)),
-    arg(I, Arr, flex(Fs,Ne,D)),
-    move(Fs, 1, IA, IB, Am, Fs1),
-    setarg(I, Arr, flex(Fs1,Ne,D)),
-    arg(A, Tot, VA), VA1 is VA-Am, setarg(A, Tot, VA1),
-    arg(B, Tot, VB), VB1 is VB+Am, setarg(B, Tot, VB1),
-    apply_steps(P, Ex, Am, Arr, Tot).
-move([], _, _, _, _, []).
-move([F|Fs], I, IA, IB, Am, [F1|Out]) :-
-    F = f(J,T,X,Lo,Hi,P),
-    (   I =:= IA -> X1 is X-Am, X1 >= Lo, F1 = f(J,T,X1,Lo,Hi,P)
-    ;   I =:= IB -> X1 is X+Am, X1 =< Hi, F1 = f(J,T,X1,Lo,Hi,P)
-    ;   F1 = F
-    ),
-    I1 is I+1, move(Fs, I1, IA, IB, Am, Out).
-
-%% ------------------------------------------------------------------ %%
-%%  Shrinking a node                                                   %%
-%% ------------------------------------------------------------------ %%
-
-%! tighten(+Blocks, +Scaled, +Lam, +U, +Ctx, -Blocks1) is semidet.
-%  Drop every option that, at these row prices, would already cost more
-%  than the best award found. Most blocks collapse to a single choice.
-tighten(Blocks, KBlocks, Lam, U, G, Blocks1) :-
-    G = ctx(Rows, NC, _, _),
-    price_grain(K),
-    maplist(whole_price(K), Lam, ILam),
-    class_prices(Rows, ILam, NC, Pi),
+%! bound(+Node, +Ctx, +State, -Node1, -Mix, -TimedOut) is semidet.
+%  Column generation. Node1 is the node with its bound raised and its options
+%  narrowed; Mix = [W-award(Totals,Sol), ...] the convex combination that
+%  attains the bound. Fails when the node holds nothing better than the best
+%  award so far.
+bound(bb(LB0, Blocks0, Sws0, Warm, Mu), G, S, bb(LB, Blocks1, Sws, Lam1, Mu), Mix, Timed) :-
+    g_nc(G, GNc), g_unit(G, GUnit), g_level(G, GLevel),
+    narrow(Blocks0, Sws0, G, Blocks, Sws, Rows),
+    factors(Sws, GNc, GUnit, Fs),
     maplist(row_bound, Rows, Bs),
-    dot(ILam, Bs, 0, Off),
-    block_costs(KBlocks, Pi, 0, Tot, Costs),
-    Slack is (U-1)*K - (Tot - Off),
-    (   Slack < 0 -> fail
-    ;   tighten_blocks(Blocks, Costs, K, Pi, Slack, Blocks1)
+    maplist(row_scale(GNc, GLevel), Rows, Scales),
+    maplist(warm_charge(Warm), Rows, Start),
+    N = n(Blocks, Rows, Bs, Scales, Fs),
+    price_step(Start, N, G, S, LBs, Col),
+    Col = col(Cost, Act, Award),
+    (   within_bounds(Act, Bs), Cost =< LBs                % legal here, at the bound
+    ->  LP = none, LBn = LBs, Mix = [1.0-Award], Lam = Start, Timed = false
+    ;   unit_scale(Blocks, GUnit, Big),
+        maplist(shrink, Bs, Scales, BsF),
+        scaled_col(Col, Scales, Col1),
+        lp_start(Col1, BsF, Big, LP0), lp_solve(LP0, LP1),
+        cg(200, N, G, S, LP1, LBs, [Start], LP, LBn, Lam, Timed),
+        lp_mix(LP, Mix)
+    ),
+    LB is max(LB0, LBn),
+    upper(S, U0), \+ geq(LB, U0),
+    price_of(N, Lam, G, Ch),
+    ( LP == none -> true ; make_awards(N, Mix, Ch, G, S) ),
+    upper(S, U), \+ geq(LB, U),
+    ( U == inf -> Blocks1 = Blocks ; tighten(N, Lam, Ch, U, G, Blocks1) ),
+    maplist(keep_charge, Rows, Lam, Lam1).
+
+%  Everything that follows, until a round settles no further switch: each one
+%  settled can owe a row of its own.
+narrow(Blocks0, Sws0, G, Blocks, Sws, Rows) :-
+    g_nc(G, NC), g_rows(G, Rows0),
+    settle(Blocks0, Sws0, G, Blocks1, Sws1),
+    findall(R, switch_row(Sws1, NC, R), Extra),
+    append(Rows0, Extra, Rows1),
+    propagate(4, Blocks1, Rows1, NC, Blocks2),
+    (   Blocks2 == Blocks1
+    ->  Blocks = Blocks1, Sws = Sws1, Rows = Rows1
+    ;   settle(Blocks2, Sws1, G, Blocks3, Sws3),
+        ( Sws3 == Sws1 -> Blocks = Blocks3, Sws = Sws3, Rows = Rows1 ; narrow(Blocks3, Sws3, G, Blocks, Sws, Rows) )
     ).
 
-block_costs([], _, T, T, []).
-block_costs([B|Bs], Pi, T0, T, [C|Cs]) :-
-    block_min(B, Pi, C, _), !,
-    T1 is T0 + C, block_costs(Bs, Pi, T1, T, Cs).
+%  A switch known to be at a level owes what that level asks for.
+switch_row(Sws, NC, row(Id, ge, B, Ws, Plain)) :-
+    member(sw(Js,Lo,_,Lv), Sws), nth0(Lo, Lv, lv(on,U,Sp,_)), Js = [J|_],
+    (   U > 0, Id = units(J), B = U, Plain = Js, findall(I-1, member(I, Js), Ws)
+    ;   Sp > 0, Id = spend(J), B = Sp, Plain = none, findall(I-1, ( member(I0, Js), I is NC + I0 ), Ws)
+    ).
 
-tighten_blocks([], _, _, _, _, []).
-tighten_blocks([B|Bs], [C|Cs], K, Pi, Slack, [B1|Out]) :-
-    B = block(I,D,A,Z,Es,Ne),
+row_bound(row(_,S,B,_,_), V) :- ( S == le -> V = B ; V is -B ).
+row_activity(Tot, row(_,S,_,Ws,_), A) :- weigh(Ws, Tot, 0, V), ( S == le -> A = V ; A is -V ).
+row_scale(_, _, row(_,_,_,_,P), 1.0) :- P \== none, !.
+row_scale(NC, Level, row(_,_,_,Ws,_), Sc) :-
+    findall(V, ( member(I-W, Ws), ( I > NC -> V is abs(W)*Level ; V is float(abs(W)) ) ), Vs),
+    max_list([1.0|Vs], Sc).
+warm_charge(Warm, row(Id,_,_,_,_), L) :- ( memberchk(Id-L0, Warm) -> L = L0 ; L = 0 ).
+keep_charge(row(Id,_,_,_,_), L, Id-L).
+shrink(B, Sc, V) :- V is B / Sc.
+scaled_col(col(C,A,W), Scales, col(C,A1,W)) :- maplist(shrink, A, Scales, A1).
+within_bounds([], []).
+within_bounds([A|As], [B|Bs]) :- A =< B, within_bounds(As, Bs).
+
+unit_scale(Blocks, Unit, Big) :-
+    findall(V, ( member(block(_,D,_,_,Es,_,H), Blocks),
+                 member(e(_,T,_,Ms,_,_,_,_), Es),
+                 member(m(_,_,P,F), Ms), V is abs(P) + abs(H*T) + abs(F) / max(1, D) ), Vs),
+    ( Vs == [] -> Big = 1.0 ; max_list(Vs, M), Big is (4.0 * M + 1.0) * Unit ).
+
+price_of(N, ILam, G, Ch) :-
+    n_rows(N, NRows), n_factors(N, NFactors),
+    charged(NRows, ILam, NFactors, G, Ch).
+
+%! price_step(+ILam, +N, +Ctx, +State, -LB, -Col) is semidet.
+%  One round at whole charges ILam: solve every block, prove a bound, and
+%  keep the answer as a column. Its cost is at this node's factors.
+price_step(ILam, N, G, S, LB, col(C, Act, award(Tot, Sol))) :-
+    n_blocks(N, NBlocks), n_bounds(N, NBounds), g_grain(G, GGrain), g_nc(G, GNc), n_rows(N, NRows), n_factors(N, NFactors), g_unit(G, GUnit),
+    price_of(N, ILam, G, Ch),
+    maplist(charge_block(Ch), NBlocks, CBs),
+    evaluate(CBs, G, Fine, Sol),
+    dot(ILam, NBounds, 0, Off),
+    LB is -((Off - Fine) div GGrain),                      % ceiling
+    totals(NBlocks, Sol, GNc, Tot),
+    maplist(row_activity(Tot), NRows, Act),
+    factored_cost(Tot, NFactors, GNc, GUnit, C),
+    offer(NBlocks, Sol, Tot, G, S).
+
+cg(K, N, G, S, LP0, LB0, Seen, LP, LB, Lam, Timed) :-
+    g_ceil(G, GCeil), g_grain(G, GGrain), n_scales(N, NScales), g_deadline(G, GDeadline),
+    upper(S, U),
+    \+ geq(LB0, U),
+    LB0 =< GCeil,                                          % else proven infeasible
+    lp_prices(LP0, Lam0),
+    maplist(whole_charge(GGrain), Lam0, NScales, ILam),
+    (   ( late(GDeadline) ; K =:= 0 )
+    ->  LP = LP0, LB = LB0, Lam = ILam, Timed = true
+    ;   memberchk(ILam, Seen)
+    ->  (   lp_short(LP0), lp_dearer(LP0, LP1)
+        ->  cg(K, N, G, S, LP1, LB0, [], LP, LB, Lam, Timed)
+        ;   LP = LP0, LB = LB0, Lam = ILam, Timed = false
+        )
+    ;   price_step(ILam, N, G, S, LB1, Col),
+        scaled_col(Col, NScales, Col1),
+        lp_add(Col1, LP0, LPa), lp_solve(LPa, LP1),
+        LB2 is max(LB0, LB1),
+        lp_value(LP1, V),
+        (   LB2 >= V - 0.5e-9*abs(V) - 0.999, \+ lp_short(LP1)
+        ->  \+ geq(LB2, U),
+            LP = LP1, LB = LB2, Timed = false,
+            lp_prices(LP1, Lam1), maplist(whole_charge(GGrain), Lam1, NScales, Lam)
+        ;   K1 is K - 1,
+            cg(K1, N, G, S, LP1, LB2, [ILam|Seen], LP, LB, Lam, Timed)
+        )
+    ).
+whole_charge(Grain, L, Sc, I) :- I is max(0, round(L/Sc*Grain)).
+
+%  Build awards from the mix.
+make_awards(N, Mix, Ch, G, S) :-
+    n_blocks(N, NBlocks), n_rows(N, NRows), n_scales(N, NScales), n_factors(N, NFactors), g_nc(G, GNc), g_unit(G, GUnit), g_in_pack(G, GInPack), g_deadline(G, GDeadline),
+    P = p(NBlocks, NRows, NScales, NFactors, Ch, GNc, GUnit, GInPack, GDeadline),
+    forall(candidate(P, Mix, Sol),
+           ( totals(NBlocks, Sol, GNc, Tot), offer(NBlocks, Sol, Tot, G, S) )).
+
+%! tighten(+N, +Lam, +Charge, +U, +Ctx, -Blocks) is semidet.
+%  Drop every option that, at these charges, would already cost more than
+%  the best award found. Most blocks collapse to a single choice.
+tighten(N, Lam, Ch, U, G, Blocks) :-
+    n_blocks(N, NBlocks), n_bounds(N, NBounds), g_grain(G, GGrain),
+    maplist(charge_block(Ch), NBlocks, CBs),
+    dot(Lam, NBounds, 0, Off),
+    maplist(block_cost, CBs, Costs),
+    sum_list(Costs, Tot),
+    Slack is (U-1)*GGrain - (Tot - Off),
+    Slack >= 0,
+    maplist(tighten_block(Ch, Slack), NBlocks, CBs, Costs, Blocks).
+block_cost(B, C) :- block_min(B, C, _), !.
+
+tighten_block(Ch, Slack, B0, CB, C, B) :-
+    B0 = block(I,D,A,Z,Es0,Ne,H), CB = block(_,_,_,_,CEs,_,_),
     Max is C + Slack,
-    length(Es, N),
-    tighten_entries(1, N, Es, D, A, Z, Ne, K, Pi, Max, Es1),
-    B1 = block(I,D,A,Z,Es1,Ne),
-    tighten_blocks(Bs, Cs, K, Pi, Slack, Out).
+    tighten_entries(Es0, CEs, [], w(D,A,Z,Ne,H,Ch,Max), Es, Changed),
+    ( Changed == true -> B = block(I,D,A,Z,Es,Ne,H) ; B = B0 ).
 
-tighten_entries(I, N, Es, _, _, _, _, _, _, _, Es) :- I > N, !.
-tighten_entries(I, N, Es0, D, A, Z, Ne, K, Pi, Max, Es) :-
-    nth1(I, Es0, E, Rest),
+%  Done holds the charged entries already passed, in reverse.
+tighten_entries([], [], _, _, [], _).
+tighten_entries([E|Es], [CE|CEs], Done, W, [E1|Out], Changed) :-
     E = e(J,T,Zf,Ms,_,_,_,_),
     (   ( Ms == [] ; Zf == nz, Ms = [_] )
-    ->  Es1 = Es0
-    ;   findall(M, ( member(M, Ms),
-                     within(J, T, nz, [M], I, Rest, D, A, Z, Ne, K, Pi, Max) ), Ms1),
-        ( Zf == z, within(J, T, z, [], I, Rest, D, A, Z, Ne, K, Pi, Max) -> Zf1 = z ; Zf1 = nz ),
-        ( Ms1 == Ms, Zf1 == Zf -> Es1 = Es0
-        ; entry(J, T, Zf1, Ms1, E1, true), nth1(I, Es1, E1, Rest) )
+    ->  E1 = E, CE1 = CE
+    ;   findall(M, ( member(M, Ms), within(J, T, nz, [M], Done, CEs, W) ), Ms1),
+        ( Zf == z, within(J, T, z, [], Done, CEs, W) -> Zf1 = z ; Zf1 = nz ),
+        (   Ms1 == Ms, Zf1 == Zf -> E1 = E, CE1 = CE
+        ;   entry(J, T, Zf1, Ms1, E1, true), Changed = true,
+            W = w(_,_,_,_,H,Ch,_), charge_entry(Ch, H, E1, CE1) )
     ),
-    I1 is I + 1,
-    tighten_entries(I1, N, Es1, D, A, Z, Ne, K, Pi, Max, Es).
+    tighten_entries(Es, CEs, [CE1|Done], W, Out, Changed).
 
-within(J, T, Zf, Ms, I, Rest, D, A, Z, Ne, K, Pi, Max) :-
+within(J, T, Zf, Ms, Done, Later, w(D,A,Z,Ne,H,Ch,Max)) :-
     entry(J, T, Zf, Ms, E, true),
-    nth1(I, Es, E, Rest),
-    scale_entries(Es, K, EsK),
-    node(EsK, D, A, Z, Ne, Pi, node(LB,_,_,_)), !,
+    charge_entry(Ch, H, E, CE),
+    reverse(Done, [CE|Later], Es),
+    relaxed_min(block(x,D,A,Z,Es,Ne,0), LB), !,
     LB =< Max.
+reverse([], L, L).
+reverse([X|Xs], L0, L) :- reverse(Xs, [X|L0], L).
 
 %% ------------------------------------------------------------------ %%
 %%  Branching                                                          %%
 %% ------------------------------------------------------------------ %%
 
-%! children(+Blocks, +Mix, +LB, +Lam, -Kids) is semidet.
-%  Split where the solutions in the mix disagree most about which mode an
-%  entry is in. Fails when they are the same solution.
-children(Blocks, Mix, LB, Lam, Kids) :-
-    pairs_keys_values(Mix, Ws, Sols),
+%! children(+Node, +Mix, +Ctx, +State, -Kids) is semidet.
+%  Settle a switch whose terms the mix does not earn; else split where the
+%  awards in the mix disagree most about which mode an entry is in; else cut
+%  a quantity; else settle a bundle. Fails when nothing is open.
+children(Node, Mix, G, S, Kids) :-
+    Node = bb(LB, Blocks, Sws, Lam, Mu),
+    (   split_switch(Sws, Mix, G, SwA, SwB)
+    ->  settle_terms(Node, Mix, G, S, SwA, SwB, Kids)
+    ;   split_block(Blocks, Mix, G, BI, Sides)
+    ->  nth1(BI, Blocks, block(Id,D,A,Z,_,Ne,H), Others),
+        findall(bb(LB, Bs, Sws, Lam, Mu),
+                ( member(E1, Sides), E1 \== none,
+                  nth1(BI, Bs, block(Id,D,A,Z,E1,Ne,H), Others) ),
+                Kids)
+    ).
+
+%! settle_terms(+Node, +Mix, +Ctx, +U, -Kids) is det.
+%  Ask terms.pl for a bound that sees the terms. It also bounds every level
+%  of every switch, which rules some out and shows which switch to split on:
+%  the one where both sides cost the most. Kids is [] if nothing is left.
+settle_terms(bb(LB0, Blocks, Sws0, Warm, Mu0), Mix, G, S, SwA0, SwB0, Kids) :-
+    upper(S, U0),
+    ( U0 == inf -> Aim is LB0 + abs(LB0) // 50 + 1 ; Aim = U0 ),
+    g_nc(G, NC), g_unit(G, Unit), g_grain(G, Grain), g_max_on(G, MaxOn), g_deadline(G, DL), g_rows(G, Rows0),
+    findall(R, switch_row(Sws0, NC, R), Extra), append(Rows0, Extra, Rows),
+    factors(Sws0, NC, Unit, Fs),
+    maplist(warm_charge(Warm), Rows, Lam),
+    maplist(row_bound, Rows, Bounds),
+    dot(Lam, Bounds, 0, Off),
+    charged(Rows, Lam, Fs, G, Ch),
+    maplist(charge_block(Ch), Blocks, CBs),
+    Target is Aim*Grain + Off,
+    ( Mu0 == none -> Rounds = 150 ; Rounds = 30 ),
+    terms_bound(t(Blocks, CBs, Sws0, Fs, NC, Grain, MaxOn), Mu0, fill(G, S, Blocks), lim(Rounds, Target, DL), Mu, B),
+    (   B == none
+    ->  LB = LB0, Found = []
+    ;   B = b(Fine, _, _), LB is max(LB0, -((Off - Fine) div Grain)),
+        findall(I-(L-C), ( level_bound(B, I, L, C0), ( C0 == inf -> C = inf ; C is -((Off - C0) div Grain) ) ), Found),
+        ( chosen_levels(B, Ls) -> guess(4, Ls, Blocks, Rows0, Warm, G, S) ; true )
+    ),
+    upper(S, U),
+    (   geq(LB, U)
+    ->  Kids = []
+    ;   findall(I-(L-C), ( member(I-(L-C), Found), C \== inf, \+ geq(C, U) ), Open),
+        length(Sws0, NS), numlist(1, NS, Is),
+        maplist(open_levels(Found, Open), Is, Sws0, Sws)
+    ->  mean_totals(Mix, Tot),
+        findall(Score-k(I,A,LA,LC),
+                ( nth1(I, Sws, sw(Js,Lo,Hi,Lv)), Lo < Hi,
+                  split_level(sw(Js,Lo,Hi,Lv), Tot, G, A),
+                  side(I, Lo, A, Open, U, LB, LA), A1 is A + 1, side(I, A1, Hi, Open, U, LB, LC),
+                  score(LA, LC, LB, Score) ), Cands),
+        (   Cands == []
+        ->  ( Sws == Sws0
+            ->  Kids = [bb(LB, Blocks, SwA0, Warm, Mu), bb(LB, Blocks, SwB0, Warm, Mu)]
+            ;   Kids = [bb(LB, Blocks, Sws, Warm, Mu)] )
+        ;   keysort(Cands, Up), last(Up, _-k(I,A,LA,LC)),
+            nth1(I, Sws, sw(Js,Lo,Hi,Lv), Rest), A1 is A + 1,
+            nth1(I, SwA, sw(Js,Lo,A,Lv), Rest), nth1(I, SwB, sw(Js,A1,Hi,Lv), Rest),
+            K1 = bb(LA, Blocks, SwA, Warm, Mu), K2 = bb(LC, Blocks, SwB, Warm, Mu),
+            ( ( LA == inf ; LC \== inf, LA > LC ) -> Kids = [K2,K1] ; Kids = [K1,K2] )
+        )
+    ;   Kids = []
+    ).
+score(A, B, LB, Score) :-
+    (   A == inf -> ( B == inf -> Score = 1.0e300 ; Score is 1.0e200 + B - LB )
+    ;   B == inf -> Score is 1.0e200 + A - LB
+    ;   Score is float((min(A, B) - LB)*4 + max(A, B) - LB) ).
+
+%  Every answer on the way may be a good award in its own right.
+fill(G, S, Blocks, Bs, Fine-Sol) :-
+    evaluate(Bs, G, Fine, Sol),
+    g_nc(G, NC), totals(Blocks, Sol, NC, Tot), offer(Blocks, Sol, Tot, G, S).
+
+%! guess(+Rounds, +Levels, +Blocks, +Rows, +Warm, +Ctx, +State) is det.
+%  Buy as if these levels were settled, see which levels that earns, repeat.
+guess(0, _, _, _, _, _, _) :- !.
+guess(N, Ls, Blocks, Rows, Warm, G, S) :-
+    (   buy_at(Ls, Blocks, Rows, Warm, G, S, Won), Won \== Ls
+    ->  N1 is N - 1, guess(N1, Won, Blocks, Rows, Warm, G, S)
+    ;   true
+    ).
+
+%! buy_at(+Levels, +Blocks, +Rows, +Warm, +Ctx, +State, -Won) is semidet.
+%  Every block at its cheapest with each supplier at the given level. A
+%  supplier who does not reach theirs is made to look cheaper, a few times.
+buy_at(Ls, Blocks0, Rows, Warm, G, S, Won) :-
+    g_sws(G, Sws0), g_nc(G, NC), g_unit(G, Unit),
+    maplist(at_level, Ls, Sws0, Sws1),
+    settle(Blocks0, Sws1, G, Blocks, Sws),
+    factors(Sws, NC, Unit, Fs),
+    maplist(warm_charge(Warm), Rows, Lam),
+    Step is max(1, Unit // 100),
+    buy_rounds(4, Step, Fs, Ls, Sws, Blocks, Rows, Lam, G, S, Won).
+buy_rounds(N, Step, Fs, Ls, Sws, Blocks, Rows, Lam, G, S, Won) :-
+    g_nc(G, NC),
+    charged(Rows, Lam, Fs, G, Ch),
+    maplist(charge_block(Ch), Blocks, CBs),
+    evaluate(CBs, G, _, Sol),
+    totals(Blocks, Sol, NC, Tot),
+    offer(Blocks, Sol, Tot, G, S),
+    maplist(level_won(Tot, NC), Sws, Won0),
+    (   N > 0, favour(Ls, Won0, Sws, Step, Fs, Fs1), Fs1 \== Fs
+    ->  N1 is N - 1, Step1 is 2*Step,
+        buy_rounds(N1, Step1, Fs1, Ls, Sws, Blocks, Rows, Lam, G, S, Won)
+    ;   Won = Won0
+    ).
+favour([], [], [], _, Fs, Fs).
+favour([L|Ls], [W|Ws], [sw(Js,_,_,_)|Ss], Step, Fs0, Fs) :-
+    ( W < L -> duplicate_term(Fs0, Fs1), cheaper(Js, Step, Fs1) ; Fs1 = Fs0 ),
+    favour(Ls, Ws, Ss, Step, Fs1, Fs).
+cheaper([], _, _).
+cheaper([J|Js], Step, Fs) :- arg(J, Fs, F), F1 is F - Step, setarg(J, Fs, F1), cheaper(Js, Step, Fs).
+
+%! polish(+Ctx, +State) is det.
+%  Move one supplier of the best award to another level at a time, for as
+%  long as that helps. Takes at most a tenth of the time that is left.
+polish(G, S) :-
+    g_sws(G, Sws), g_deadline(G, DL), arg(1, S, U), arg(5, S, Last),
+    (   ( Sws == [] ; U == none ; U == Last )
+    ->  true
+    ;   get_time(T0),
+        ( DL == inf -> Stop is T0 + 10 ; Stop is T0 + (DL - T0) / 10 ),
+        polish_rounds(G, S, Stop),
+        arg(1, S, U1), nb_setarg(5, S, U1)
+    ).
+polish_rounds(G, S, Stop) :-
+    g_sws(G, Sws), g_nc(G, NC), g_blocks(G, Blocks), g_rows(G, Rows),
+    arg(1, S, U), arg(2, S, Sol),
+    totals(Blocks, Sol, NC, Tot),
+    maplist(level_now(Tot, NC), Sws, Ls),
+    (   nth1(I, Sws, sw(_,Lo,Hi,_)), Lo < Hi,
+        nth1(I, Ls, L, Others), between(Lo, Hi, L1), L1 =\= L,
+        ( past(Stop) -> ! , fail ; true ),
+        nth1(I, Try, L1, Others),
+        \+ \+ buy_at(Try, Blocks, Rows, [], G, S, _),
+        arg(1, S, U1), U1 < U
+    ->  polish_rounds(G, S, Stop)
+    ;   true
+    ).
+level_now(Tot, NC, sw(Js,_,_,Lv), L) :- won(Js, Tot, NC, U, Sp), reached(Lv, U, Sp, L).
+past(T) :- get_time(Now), Now >= T.
+at_level(L, sw(Js,_,_,Lv), sw(Js,L,L,Lv)).
+level_won(Tot, NC, sw(Js,L0,_,Lv), L) :-
+    won(Js, Tot, NC, U, Sp), ( reached(Lv, U, Sp, L1), L1 \== none -> L = L1 ; L = L0 ).
+
+%  Fails if every level is out.
+open_levels([], _, _, Sw, Sw) :- !.
+open_levels(_, Open, I, sw(Js,_,_,Lv), sw(Js,Lo,Hi,Lv)) :-
+    findall(L, member(I-(L-_), Open), Ls), Ls \== [],
+    min_list(Ls, Lo), max_list(Ls, Hi).
+
+split_level(Sw, Tot, G, A) :- unearned(Sw, Tot, G, A, _), !.
+split_level(sw(Js,0,_,[lv(off,_,_,_)|_]), Tot, G, 0) :-
+    g_max_on(G, Max), Max \== inf, g_nc(G, NC), won(Js, Tot, NC, U, _), U > 1.0e-9.
+
+%  The cheapest bound among levels A to B, never below the node's own.
+side(I, A, B, Open, U, LB0, LB) :-
+    findall(C, ( member(I-(L-C), Open), L >= A, L =< B ), Cs),
+    ( Cs == [] -> LB = U ; min_list(Cs, C), LB is max(LB0, C) ).
+
+split_switch(Sws, Mix, G, SwA, SwB) :-
+    g_max_on(G, GMaxOn), g_nc(G, GNc),
+    Sws \== [],
+    mean_totals(Mix, Tot),
+    findall(Err-(I-A), ( nth1(I, Sws, Sw), unearned(Sw, Tot, G, A, Err) ), Es),
+    (   Es \== []
+    ->  keysort(Es, Up), last(Up, _-(I-A))
+    ;   GMaxOn \== inf,
+        findall(Sp-(I-0), ( nth1(I, Sws, sw(Js,0,_,[lv(off,_,_,_)|_])), won(Js, Tot, GNc, U, Sp), U > 1.0e-9 ), Us),
+        include(is_on, Sws, On), length(On, NOn), length(Us, NUs),
+        NOn + NUs > GMaxOn
+    ->  keysort(Us, [_-(I-A)|_])
+    ),
+    nth1(I, Sws, sw(Js,Lo,Hi,Lv), Rest),
+    A1 is A + 1,
+    nth1(I, SwA, sw(Js,Lo,A,Lv), Rest),
+    nth1(I, SwB, sw(Js,A1,Hi,Lv), Rest).
+
+%  Err: how much too cheap the open terms make this supplier.
+unearned(sw(Js,Lo,Hi,Lv), Tot, G, A, Err) :-
+    g_nc(G, GNc), g_unit(G, GUnit),
+    Lo < Hi,
+    won(Js, Tot, GNc, U, Sp),
+    U > 1.0e-9,
+    nth0(Hi, Lv, lv(_,_,_,Best)),
+    reached(Lv, U + 1.0e-7*U, Sp + 1.0e-9*abs(Sp), A0),
+    (   A0 == none
+    ->  A = 0, Err is (GUnit - Best)*Sp + Sp + 1.0
+    ;   A is max(Lo, min(A0, Hi)), A < Hi,
+        nth0(A, Lv, lv(_,_,_,F)),
+        Err is (F - Best)*Sp, Err > 0
+    ).
+
+%  Totals of the whole mix. One award alone keeps its exact integers.
+mean_totals([_-award(Tot,_)], Tot) :- !.
+mean_totals(Mix, Tot) :-
+    findall(L, ( member(W-award(T,_), Mix), T =.. [_|L0], maplist(weighted(W), L0, L) ), [L1|Ls]),
+    foldl(add_lists, Ls, L1, L), Tot =.. [z|L].
+weighted(W, X, Y) :- Y is W*X.
+add_lists(A, B, C) :- maplist(plus_, A, B, C).
+plus_(X, Y, Z) :- Z is X + Y.
+
+split_block(Blocks, Mix, G, BI, Sides) :-
+    g_packs(G, GPacks),
+    pairs_keys_values(Mix, Ws, Aws), maplist(arg(2), Aws, Sols),
     B0 = best(0.0, none, low),
     disagree(Blocks, Sols, Ws, 1, B0),
-    nth1(BI, Blocks, block(Id,D,A,Z,Es,Ne), Others),
-    (   B0 = best(_, at(BI, EI, X), _)
-    ->  split_at(EI, Es, X, EsA, EsB)
-    ;   % Same modes everywhere: repair normally finishes these. When it
-        % does not, cut the range of a quantity the mix disagrees on.
-        spread(Sols, Ws, BI, EI, X)
-    ->  nth1(EI, Es, E, Rest),
+    (   B0 = best(_, at(BI, EI, X), Side)
+    ->  nth1(BI, Blocks, block(_,_,_,_,Es,_,_)),
+        split_at(EI, Es, X, EsA, EsB),
+        ( Side == high -> Sides = [EsB, EsA] ; Sides = [EsA, EsB] )
+    ;   spread(Sols, Ws, BI, EI, X)
+    ->  nth1(BI, Blocks, block(_,_,_,_,Es,_,_)),
+        nth1(EI, Es, E, Rest),
         cut_entry(E, X, A1, B1),
         ( A1 == none -> EsA = none ; nth1(EI, EsA, A1, Rest) ),
-        ( B1 == none -> EsB = none ; nth1(EI, EsB, B1, Rest) )
-    ),
-    ( arg(3, B0, high) -> Sides = [EsB, EsA] ; Sides = [EsA, EsB] ),
-    findall(bb(LB, Bs, Cols, Lam),
-            ( member(E1, Sides), E1 \== none,
-              nth1(BI, Bs, block(Id,D,A,Z,E1,Ne), Others),
-              Cols = [] ),
-            Kids).
+        ( B1 == none -> EsB = none ; nth1(EI, EsB, B1, Rest) ),
+        Sides = [EsA, EsB]
+    ;   open_bundle(GPacks, Blocks, BI, EI, Es)
+    ->  split_at(EI, Es, 0, EsA, EsB), Sides = [EsB, EsA]
+    ).
+
+open_bundle(Packs, Blocks, B, I, Es) :-
+    member(pack(_,Bns), Packs), member(bundle([at(B,I,_)|_]), Bns),
+    nth1(B, Blocks, block(_,_,_,_,Es,_,_)), nth1(I, Es, e(_,_,z,[_|_],_,_,_,_)), !.
 
 spread(Sols, Ws, BI, EI, X) :-
     Sols = [First|_],
@@ -1321,6 +1080,7 @@ spread(Sols, Ws, BI, EI, X) :-
     sum_list(Ws, WT),
     min_list(Vs, Mn), max_list(Vs, Mx),
     X is max(Mn, min(Mx - 1, floor(S / WT))).
+add_product(V, W, S0, S) :- S is S0 + V*W.
 
 cut_entry(e(J,T,Z,Ms,_,_,_,_), X, A, B) :-
     findall(m(L,H1,P,F), ( member(m(L,H,P,F), Ms), L =< X, H1 is min(H,X) ), LowMs),
@@ -1331,7 +1091,7 @@ cut_entry(e(J,T,Z,Ms,_,_,_,_), X, A, B) :-
     ( OkB == true -> B = B0 ; B = none ).
 
 disagree([], _, _, _, _).
-disagree([block(_,_,_,NMax,Es,_)|Bs], Sols, Ws, I, Best) :-
+disagree([block(_,_,_,NMax,Es,_,_)|Bs], Sols, Ws, I, Best) :-
     heads(Sols, Hs, Ts),
     (   Hs = [_-X0|Hr], \+ ( member(_-X1, Hr), X1 \== X0 )
     ->  true
@@ -1340,6 +1100,8 @@ disagree([block(_,_,_,NMax,Es,_)|Bs], Sols, Ws, I, Best) :-
     ),
     I1 is I + 1,
     disagree(Bs, Ts, Ws, I1, Best).
+heads([], [], []).
+heads([[H|T]|Os], [H|Hs], [T|Ts]) :- heads(Os, Hs, Ts).
 
 disagree_entries([], _, _, _, _, _, _).
 disagree_entries([E|Es], Xss, Ws, NMax, I, K, Best) :-
@@ -1375,18 +1137,3 @@ weight_of([I|Is], L, [W|Ws], W0, W1) :-
     ( I =:= L -> W2 is W0+W ; W2 = W0 ), weight_of(Is, L, Ws, W2, W1).
 split_point(0, _, 0) :- !.
 split_point(I, Ms, X) :- nth1(I, Ms, m(X,_,_,_)).
-
-%% ------------------------------------------------------------------ %%
-%%  Small things for maplist and foldl                                 %%
-%% ------------------------------------------------------------------ %%
-%
-%  Named rather than written as lambdas: SWI-Prolog 10 compiles a lambda on
-%  first use, and a first use inside snapshot/1 is undone when it ends.
-
-whole_price(K, L, I) :- I is max(0, round(L*K)).
-to_float(X, Y) :- Y is float(X).
-zero(_, 0.0).
-dual_price(Y, L) :- L is max(0.0, -Y).
-raise_short(Big, b(short(K),_,X,R), B) :- !, B = b(short(K),Big,X,R).
-raise_short(_, B, B).
-add_product(V, W, S0, S) :- S is S0 + V*W.

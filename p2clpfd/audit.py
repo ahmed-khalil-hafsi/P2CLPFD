@@ -34,7 +34,8 @@ _APPLIED = {
     "demand", "cost", "tier", "capacity", "moq", "share_min", "share_max", "fixed_cost", "min_suppliers",
     "max_suppliers", "dual_source", "min_award", "share_increment", "global_capacity", "max_global_share", "noncost_adjustment",
     "region", "fx_rate", "logistics_cost", "rebate", "supplier_route", "route_capacity", "max_route_share", "otif",
-    "min_otif", "lead_time", "max_lead_time", "certification", "required_cert",
+    "rebate_tier", "spend_cap", "spend_share_cap", "min_total_award", "supplier_group", "group_share_min", "group_share_max",
+    "max_total_suppliers", "bundle_cost", "bundle_moq", "bundle_fixed", "min_otif", "lead_time", "max_lead_time", "certification", "required_cert",
 }
 #: Facts that only a plan over time uses. An award has no periods.
 _PLAN_ONLY = {"period_demand", "period_capacity", "holding_cost"}
@@ -104,6 +105,7 @@ def check(event: Event, award: dict, grid: Optional[dict] = None) -> dict:
         problems.append(f"{part} is awarded but is not in the data.")
 
     quoted = {(k[1], k[2]) for k in facts if k[0] in ("cost", "tier")}
+    quoted |= {(k[1], k[3]) for k in facts if k[0] == "bundle_cost"}
     promised: dict[str, list] = {}
     for key, pct in facts.items():
         if key[0] == "share_min" and pct > 0 and (key[2], key[1]) in quoted:
@@ -132,12 +134,12 @@ def check(event: Event, award: dict, grid: Optional[dict] = None) -> dict:
             if not isinstance(qty, int) or qty < 0:
                 problems.append(f"{who} is awarded {qty}, which is not a whole quantity.")
                 continue
-            problems += [f"{who} {why}" for why in _broken(facts, supplier, part, qty, need, step)]
-            price = _landed(facts, supplier, part, qty)
+            problems += [f"{who} {why}" for why in _broken(facts, supplier, part, qty, need, step, row.get("bundle"))]
+            price = _landed(facts, supplier, part, qty, row.get("bundle"))
             if price is None:
                 problems.append(f"{who} is awarded {units(qty)}, which they did not quote a price for.")
                 continue
-            fixed = get(("fixed_cost", supplier, part), Fraction(0))
+            fixed = get(("fixed_cost", supplier, part) if "bundle" not in row else ("bundle_fixed", supplier, row["bundle"], part), Fraction(0))
             for what, stated, real in (("unit cost", row["unit_cost"], price), ("subtotal", row["subtotal"], price * qty),
                                        ("one-off cost", row["fixed_cost"], fixed)):
                 if not _same(stated, real):
@@ -152,11 +154,15 @@ def check(event: Event, award: dict, grid: Optional[dict] = None) -> dict:
         route = get(("supplier_route", supplier))
         if route is not None:
             routes[route] = routes.get(route, Fraction(0)) + quantity
-        threshold, pct = get(("rebate", supplier), (None, None))
-        earned = threshold is not None and quantity >= threshold
-        cost += spend[supplier] * (100 - pct) / 100 if earned else spend[supplier]
+        cost += spend[supplier] * (100 - _rebate(facts, supplier, quantity, spend[supplier])) / 100
     for route, quantity in routes.items():
         problems += _over(f"route {route}", quantity, volume, get(("route_capacity", route)), get(("max_route_share", route)))
+    problems += _spend_rules(facts, spend)
+    for supplier, bundle in {(s, r["bundle"]) for rows in given.values() for s, r in rows.items() if r["qty"] and "bundle" in r}:
+        for part in sorted(k[3] for k in facts if k[:3] == ("bundle_cost", supplier, bundle)):
+            row = given.get(part, {}).get(supplier, {"qty": 0})
+            if not row["qty"] or row.get("bundle") != bundle:
+                problems.append(f"{supplier} is paid the prices of bundle {bundle} without winning {part} in it.")
     if not problems and not _same(award["tco"], cost):
         problems.append(f"The total is given as {money(award['tco'])}, but the award adds up to {money(_n(cost))}.")
 
@@ -164,10 +170,47 @@ def check(event: Event, award: dict, grid: Optional[dict] = None) -> dict:
     return {"problems": problems, "not_checked": sorted(unknown), "tco": _n(cost)}
 
 
-def _broken(facts: dict, supplier: str, part: str, qty: int, need: Fraction, step: Optional[Fraction]) -> list[str]:
+def _rebate(facts: dict, supplier: str, quantity: Fraction, spend: Fraction) -> Fraction:
+    """The % off that a supplier's whole award earns."""
+    threshold, pct = facts.get(("rebate", supplier), (None, None))
+    earned = [pct] if threshold is not None and quantity >= threshold else []
+    for key, pct in facts.items():
+        if key[:2] == ("rebate_tier", supplier) and (quantity if key[2] == "units" else spend) >= key[3]:
+            earned.append(pct)
+    return max(earned, default=Fraction(0))
+
+
+def _spend_rules(facts: dict, spend: dict[str, Fraction]) -> list[str]:
+    """The rules on money and on the number of suppliers that an award breaks. Spend is before rebates."""
+    get, out, total = facts.get, [], sum(spend.values())
+    groups: dict[str, Fraction] = {}
+    for supplier, amount in sorted(spend.items()):
+        most, most_pct, least = (get((rule, supplier)) for rule in ("spend_cap", "spend_share_cap", "min_total_award"))
+        if most is not None and amount > most:
+            out.append(f"{supplier} is paid {money(_n(amount))}, above the limit of {money(_n(most))}.")
+        if most_pct is not None and amount * 100 > most_pct * total:
+            out.append(f"{supplier} has more than {percent(_n(most_pct))} of the spend.")
+        if least is not None and amount < least:
+            out.append(f"{supplier} is paid {money(_n(amount))}, below the {money(_n(least))} they need to take part.")
+        group = get(("supplier_group", supplier))
+        groups[group] = groups.get(group, Fraction(0)) + amount
+    for key, pct in sorted((k, v) for k, v in facts.items() if k[0] in ("group_share_min", "group_share_max")):
+        amount = groups.get(key[1], Fraction(0)) * 100
+        if amount < pct * total if key[0] == "group_share_min" else amount > pct * total:
+            out.append(f"Group {key[1]} has {'less' if key[0] == 'group_share_min' else 'more'} than {percent(_n(pct))} of the spend.")
+    most = get(("max_total_suppliers",))
+    if most is not None and len(spend) > most:
+        out.append(f"{len(spend)} suppliers are used, and at most {units(most)} may be.")
+    return out
+
+
+def _broken(facts: dict, supplier: str, part: str, qty: int, need: Fraction, step: Optional[Fraction],
+            bundle: Optional[str] = None) -> list[str]:
     """The rules on one quote that an award of `qty` breaks."""
     get, out = facts.get, []
     smallest, largest, most_pct = get(("moq", supplier, part)), get(("capacity", supplier, part)), get(("share_max", part, supplier))
+    if bundle is not None:
+        smallest = get(("bundle_moq", supplier, bundle, part), need)
     if smallest is not None and qty < smallest:
         out.append(f"is awarded {units(qty)}, below their minimum order of {units(smallest)}.")
     if qty * 100 < get(("min_award", part), 0) * need:
@@ -201,12 +244,14 @@ def _over(who: str, quantity: Fraction, volume: Fraction, most: Optional[Fractio
     return out
 
 
-def _landed(facts: dict, supplier: str, part: str, qty: int) -> Optional[Fraction]:
+def _landed(facts: dict, supplier: str, part: str, qty: int, bundle: Optional[str] = None) -> Optional[Fraction]:
     """The price per unit with exchange rate, freight and adjustment."""
     raw, start = facts.get(("cost", supplier, part)), 0
     for at, price in facts.get(("breaks", supplier, part), ()):
         if start <= at <= qty:
             raw, start = price, at
+    if bundle is not None:
+        raw = facts.get(("bundle_cost", supplier, bundle, part))
     if raw is None:
         return None
     region = facts.get(("region", supplier))

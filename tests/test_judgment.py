@@ -186,6 +186,13 @@ class TestRebateProximity(unittest.TestCase):
         self.assertEqual(findings[0].kind, "rebate_near_miss")
         self.assertEqual(findings[0].detail["gap"], 5)
 
+    def test_a_level_on_spend_is_told_in_money(self):
+        sol = _solution(9500, [_part("p1", [_supplier("a", 95, 9500)])])
+        rebates = [{"supplier": "a", "basis": "spend", "threshold": at, "pct": pct} for at, pct in ((10500, 4), (10000, 2))]
+        findings = assess_rebate_proximity(sol, rebates)
+        self.assertEqual([f.detail["threshold"] for f in findings], [10000])
+        self.assertIn("500 short of a's 2% rebate", findings[0].say_to_user)
+
     def test_far_short_is_not_reported(self):
         sol = _solution(1000, [_part("p1", [_supplier("a", 10, 100)])])
         rebates = [{"supplier": "a", "threshold": 100, "pct": 5}]

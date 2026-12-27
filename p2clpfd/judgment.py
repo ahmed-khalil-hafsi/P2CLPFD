@@ -251,23 +251,30 @@ def assess_close_quotes(targets: Optional[dict]) -> list[Finding]:
 def assess_rebate_proximity(solution: dict, rebates: list[dict]) -> list[Finding]:
     """An award that lands just short of a rebate is a conversation to have."""
     volume: dict[str, int] = {}
+    spend: dict[str, float] = {}
     for part in solution.get("allocations", []):
         for s in part.get("suppliers", []):
             volume[s["supplier"]] = volume.get(s["supplier"], 0) + s.get("qty", 0)
+            spend[s["supplier"]] = spend.get(s["supplier"], 0) + s.get("subtotal", 0) + s.get("fixed_cost", 0)
 
     findings = []
-    for rebate in rebates:
+    named = set()
+    for rebate in sorted(rebates, key=lambda r: r["threshold"]):
         supplier, threshold = rebate["supplier"], rebate["threshold"]
-        actual = volume.get(supplier, 0)
+        on_spend = rebate.get("basis") == "spend"
+        actual = (spend if on_spend else volume).get(supplier, 0)
         gap = threshold - actual
-        if actual and 0 < gap <= threshold * REBATE_NEAR_MISS:
+        # Of several levels, only the next one up is within reach.
+        if actual and 0 < gap <= threshold * REBATE_NEAR_MISS and (supplier, on_spend) not in named:
+            named.add((supplier, on_spend))
+            amount = money if on_spend else units
             findings.append(Finding(
                 kind="rebate_near_miss", severity="opportunity",
-                say_to_user=(f"You are {units(gap)} units short of {supplier}'s {percent(rebate['pct'])} rebate "
-                             f"(it needs {units(threshold)}, the award has {units(actual)}). Reaching it costs more than "
+                say_to_user=(f"You are {amount(gap)}{'' if on_spend else ' units'} short of {supplier}'s {percent(rebate['pct'])} rebate "
+                             f"(it needs {amount(threshold)}{' of spend' if on_spend else ''}, the award has {amount(actual)}). Reaching it costs more than "
                              f"it returns at today's terms, so ask them to lower the threshold."),
                 detail={"supplier": supplier, "threshold": threshold, "awarded": actual,
-                        "gap": gap, "rebate_pct": rebate["pct"]},
+                        "gap": gap, "rebate_pct": rebate["pct"], "basis": rebate.get("basis", "units")},
             ))
     return findings
 

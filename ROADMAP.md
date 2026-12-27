@@ -2,16 +2,20 @@
 
 What is worth doing next, most useful first.
 
-**Cap a supplier's share of spend.** Caps are on units. Buyers usually mean money. Spend depends on price breaks and
-rebates, so the cap is no longer a plain total and needs its own treatment in the engine.
+**The full rule set over several periods.** `plan` applies prices, price breaks, capacity, minimum orders, holding cost,
+qualification, rebates and every rule across parts. It lists the rules it leaves out: shares of a part, supplier counts
+on a part, one-off costs and award steps. Bundles cannot have periods.
 
-**The full rule set over several periods.** `plan` applies prices, price breaks, capacity, minimum orders, supplier
-capacity, qualification and holding cost. It lists the rules it leaves out: shares, supplier counts, one-off costs,
-rebates, portfolio caps and routes.
+**Prove events with many rebates faster.** With 300 parts and 12 suppliers who each offer two rebate levels, the award
+is within 0.2% of the best possible after 20 seconds, but not proven. The bound in `pl/terms.pl` has a gap of about 0.4%
+before any branching, and branching closes it slowly.
 
-**Prove the hardest events faster.** Of 1,000 random events with a hostile mix of rules, two were not proven within 10
-seconds. Events with hundreds of parts, a cap that binds and a charge per award stop at a gap well under 0.01%. Stronger
-bounds for one-off costs would help both.
+**Notice limits on spend that leave no room.** At least 30% for a group whose only supplier may have at most 30% is an
+equation in whole units. The engine searches for a solution until the time runs out instead of seeing that there is
+none.
+
+**Discounts across parts.** "3% off the pumps if we also win the valves" can only be written as a bundle today, which
+fixes the volumes on both sides.
 
 ## Rules for working on the engine
 

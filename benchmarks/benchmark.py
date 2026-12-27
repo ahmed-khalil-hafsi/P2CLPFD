@@ -23,7 +23,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from p2clpfd import Solver, SolveTimeout  # noqa: E402
 
 #: name -> (parts, suppliers, rules). A rule with a fraction applies to that
-#: share of the rows; cap and route_cap are percentages of all volume.
+#: share of the rows, parts or suppliers; cap is a percentage of all volume,
+#: spend_share and group_min of all spend; max_total and bundles are counts.
 CASES = {
     "10 parts, no shared rules": (10, 5, {}),
     "1,000 parts, no shared rules": (1000, 5, {}),
@@ -33,6 +34,14 @@ CASES = {
     "20 parts, 30% cap, dual sourcing, minimum orders": (20, 5, {"cap": 30, "dual": 1, "moq": 1}),
     "200 parts, 25% cap, all of the above plus tooling": (200, 5, {"cap": 25, "dual": 1, "moq": 1, "fixed": 1}),
     "1,000 parts, 25% cap": (1000, 5, {"cap": 25}),
+    "300 parts, 12 suppliers, 25% of spend each": (300, 12, {"spend_share": 25, "moq": 0.5, "fixed": 0.3}),
+    "300 parts, 12 suppliers, rebates at two spend levels": (300, 12, {"rebates": 1, "moq": 0.5}),
+    "300 parts, 12 suppliers, at most 5 of them": (300, 12, {"max_total": 5, "moq": 0.5}),
+    "300 parts, 12 suppliers, bundles of ten parts": (300, 12, {"bundles": 4}),
+    "300 parts, 12 suppliers, 30% to local suppliers, 25% of spend each, rebates, at most 8":
+        (300, 12, {"spend_share": 25, "rebates": 0.5, "max_total": 8, "group_min": 30, "moq": 0.5, "fixed": 0.3}),
+    "1,000 parts, 20 suppliers, 20% of spend each, dual sourcing, minimum orders":
+        (1000, 20, {"spend_share": 20, "dual": 0.3, "moq": 0.5}),
 }
 
 
@@ -68,6 +77,39 @@ def event(seed: int, parts: int, suppliers: int, rules: dict) -> list[dict]:
             if rules.get("cap"):
                 row["global_share_cap"] = rules["cap"]
             rows.append(row)
+    return shared_rules(rng, rows, names, rules)
+
+
+def shared_rules(rng: random.Random, rows: list[dict], names: list[str], rules: dict) -> list[dict]:
+    """Add the rules that look at a supplier's whole award, and prices for parts together."""
+    typical = sum(r["unit_cost"] * r["demand"] for r in rows) // len(names) ** 2
+    every: dict[str, dict] = {s: {} for s in names}
+    for i, s in enumerate(names):
+        if rules.get("spend_share"):
+            every[s]["spend_share_cap"] = rules["spend_share"]
+        if rng.random() < rules.get("spend_cap", 0):
+            every[s]["spend_cap"] = round(typical * rng.uniform(1, 3))
+        if rng.random() < rules.get("min_total", 0):
+            every[s]["min_total_award"] = max(1, round(typical * rng.uniform(0.2, 1)))
+        if rng.random() < rules.get("rebates", 0):
+            low = max(1, round(typical * rng.uniform(0.5, 1.5)))
+            every[s]["spend_rebates"] = f"{low}:{rng.choice([1, 2])}; {2 * low}:{rng.choice([3, 5])}"
+        if rules.get("group_min"):
+            every[s]["group"] = "local" if i % 3 == 0 else "other"
+            if i % 3 == 0:
+                every[s]["group_share_min"] = rules["group_min"]
+    rows = [{**r, **every[r["supplier"]]} for r in rows]
+    if rules.get("max_total"):
+        rows[0]["max_total_suppliers"] = rules["max_total"]
+    parts = list(dict.fromkeys(r["part"] for r in rows))
+    quoted = {(r["supplier"], r["part"]): r for r in rows}
+    for s in names:
+        for b in range(rules.get("bundles", 0)):
+            for part in rng.sample(parts, min(10, len(parts))):
+                row = {k: v for k, v in quoted[s, part].items() if k not in ("capacity", "moq", "fixed_cost", "share_max")}
+                row.update(bundle=f"b{b}", unit_cost=max(1, round(row["unit_cost"] * rng.uniform(0.85, 0.97))),
+                           moq=max(1, row["demand"] // rng.choice([1, 2, 3])))
+                rows.append(row)
     return rows
 
 
@@ -77,8 +119,9 @@ def highs(rows: list[dict], limit: float) -> tuple[str, float, float]:
     from scipy.optimize import Bounds, LinearConstraint, milp
     from scipy.sparse import coo_matrix
 
-    n = len(rows)  # variables: a quantity per row, then an on/off switch per row
-    cost = [r["unit_cost"] for r in rows] + [r.get("fixed_cost", 0) for r in rows]
+    n = len(rows)  # variables: a quantity per row, an on/off switch per row, then the extras
+    cost = [float(r["unit_cost"]) for r in rows] + [float(r.get("fixed_cost", 0)) for r in rows]
+    upper, whole = [r["demand"] for r in rows] + [1] * n, [1] * (2 * n)
     entries, low, high = [], [], []
 
     def constrain(terms, at_least, at_most):
@@ -86,33 +129,92 @@ def highs(rows: list[dict], limit: float) -> tuple[str, float, float]:
         low.append(at_least)
         high.append(at_most)
 
-    by_part, by_supplier = {}, {}
+    def variable(price=0.0, most=1.0, integer=1):
+        cost.append(price)
+        upper.append(most)
+        whole.append(integer)
+        return len(cost) - 1
+
+    by_part, by_supplier, by_pair, by_bundle = {}, {}, {}, {}
     for i, r in enumerate(rows):
         by_part.setdefault(r["part"], []).append(i)
         by_supplier.setdefault(r["supplier"], []).append(i)
-        d = r["demand"]
-        most = min(d, r.get("capacity", d), r.get("share_max", 100) * d // 100)
-        least = max(1, r.get("moq", 1), -(-r.get("share_min", 0) * d // 100),
-                    -(-r.get("min_award_pct", 0) * d // 100))
+        by_pair.setdefault((r["supplier"], r["part"]), []).append(i)
+        if "bundle" in r:
+            by_bundle.setdefault((r["supplier"], r["bundle"]), []).append(i)
+    pair_rule = {}  # a rule on a supplier's quote also holds for what they win of the part in a bundle
+    for r in rows:
+        kept = pair_rule.setdefault((r["supplier"], r["part"]), {})
+        kept.update({k: r[k] for k in ("capacity", "share_max", "share_min", "min_award_pct") if k in r})
+    for i, r in enumerate(rows):
+        d, rule = r["demand"], pair_rule[r["supplier"], r["part"]]
+        most = min(d, rule.get("capacity", d), rule.get("share_max", 100) * d // 100)
+        least = max(1, r.get("moq", d if "bundle" in r else 1), -(-rule.get("share_min", 0) * d // 100),
+                    -(-rule.get("min_award_pct", 0) * d // 100))
         constrain([(i, 1), (n + i, -most)], -np.inf, 0)
         constrain([(i, 1), (n + i, -least)], 0, np.inf)
-        if r.get("share_min"):
-            constrain([(n + i, 1)], 1, 1)
+    for pair, members in by_pair.items():
+        constrain([(n + i, 1) for i in members], 1 if pair_rule[pair].get("share_min") else 0, 1)
+    for members in by_bundle.values():
+        won = variable()
+        for i in members:
+            constrain([(n + i, 1), (won, -1)], 0, 0)
     for members in by_part.values():
         first = rows[members[0]]
         constrain([(i, 1) for i in members], first["demand"], first["demand"])
         constrain([(n + i, 1) for i in members], first.get("min_suppliers", 1), len(members))
     volume = sum(rows[m[0]]["demand"] for m in by_part.values())
-    for members in by_supplier.values():
-        cap = rows[members[0]].get("global_share_cap", 100)
+    spend = {s: [(i, cost[i]) for i in m] + [(n + i, cost[n + i]) for i in m if cost[n + i]] for s, m in by_supplier.items()}
+    everything = [term for terms in spend.values() for term in terms]
+    # Constraints on money are divided by this, so that every row is of a similar size.
+    unit = sum(max(rows[i]["unit_cost"] for i in m) * rows[m[0]]["demand"] for m in by_part.values()) / 100
+    # A share of spend is a row over every quote. One total that they share keeps the model small.
+    total = variable(most=np.inf, integer=0)
+    constrain([(c, v / unit) for c, v in everything] + [(total, -1)], 0, 0)
+
+    def share(suppliers, least_pct, most_pct):
+        terms = [(c, v / unit) for s in suppliers for c, v in spend[s]]
+        if least_pct is not None:
+            constrain(terms + [(total, -least_pct / 100)], 0, np.inf)
+        if most_pct is not None:
+            constrain(terms + [(total, -most_pct / 100)], -np.inf, 0)
+
+    used, groups = {}, {}
+    for s, members in by_supplier.items():
+        first = rows[members[0]]
+        cap = first.get("global_share_cap", 100)
         constrain([(i, 1) for i in members], 0, cap * volume // 100)
+        share([s], None, first.get("spend_share_cap"))
+        if "spend_cap" in first:
+            constrain([(c, v / unit) for c, v in spend[s]], 0, first["spend_cap"] / unit)
+        used[s] = variable()
+        for i in members:
+            constrain([(n + i, 1), (used[s], -1)], -np.inf, 0)
+        if "min_total_award" in first:
+            constrain([(c, v / unit) for c, v in spend[s]] + [(used[s], -first["min_total_award"] / unit)], 0, np.inf)
+        levels = []
+        for level in filter(None, first.get("spend_rebates", "").split(";")):
+            start, pct = map(int, level.split(":"))
+            levels.append(variable())
+            saved = variable(-unit, np.inf, 0)
+            constrain([(c, v / unit) for c, v in spend[s]] + [(levels[-1], -start / unit)], 0, np.inf)
+            constrain([(saved, 1)] + [(c, -v * pct / 100 / unit) for c, v in spend[s]], -np.inf, 0)
+            constrain([(saved, 1), (levels[-1], -pct)], -np.inf, 0)  # unit is 1% of the most anyone could bill
+        if levels:
+            constrain([(level, 1) for level in levels], 0, 1)
+        if "group" in first:
+            groups.setdefault(first["group"], []).append(s)
+    for members in groups.values():
+        first = rows[by_supplier[members[0]][0]]
+        share(members, first.get("group_share_min"), first.get("group_share_max"))
+    most = next((r["max_total_suppliers"] for r in rows if "max_total_suppliers" in r), len(used))
+    constrain([(z, 1) for z in used.values()], 0, most)
 
     at, column, value = zip(*entries)
-    matrix = coo_matrix((value, (at, column)), shape=(len(low), 2 * n)).tocsr()
-    upper = [r["demand"] for r in rows] + [1] * n
+    matrix = coo_matrix((value, (at, column)), shape=(len(low), len(cost))).tocsr()
     start = time.perf_counter()
     result = milp(np.array(cost, float), constraints=LinearConstraint(matrix, low, high), bounds=Bounds(0, upper),
-                  integrality=np.ones(2 * n), options={"mip_rel_gap": 0, "time_limit": limit})
+                  integrality=np.array(whole), options={"mip_rel_gap": 0, "time_limit": limit})
     status = {0: "optimal", 1: "time limit", 2: "infeasible"}.get(result.status, "failed")
     return status, result.fun, time.perf_counter() - start
 
@@ -142,7 +244,9 @@ def compare_random(solver: Solver, count: int) -> int:
         rng = random.Random(seed)
         rules = {k: rng.choice(v) for k, v in {
             "cap": [0, 0, 25, 30, 40, 55], "moq": [0, 0.5, 1], "fixed": [0, 0.5, 1], "dual": [0, 0.5, 1],
-            "share_max": [0, 0.3], "share_min": [0, 0.1], "min_award": [0, 0.4], "demand": [(3, 12), (20, 400), (1000, 90000)]}.items()}
+            "share_max": [0, 0.3], "share_min": [0, 0.1], "min_award": [0, 0.4],
+            "spend_share": [0, 0, 0, 30, 45, 60], "spend_cap": [0, 0, 0.5], "min_total": [0, 0, 0.5], "rebates": [0, 0, 1],
+            "group_min": [0, 0, 0, 25, 60], "max_total": [0, 0, 2, 3], "bundles": [0, 0, 1, 2], "demand": [(3, 12), (20, 400), (1000, 90000)]}.items()}
         rows = event(seed, rng.randint(1, 8), rng.randint(2, 6), rules)
         a, b = ours(solver, rows, 10), highs(rows, 15)
         feasible += b[0] == "optimal"

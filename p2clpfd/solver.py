@@ -501,11 +501,12 @@ class Solver:
         return self.rules()["excluded"]
 
     def rebates(self) -> list:
-        """Rebates on offer: ``[{supplier, threshold, pct}, ...]``."""
-        return [
-            {"supplier": k[1], "threshold": int(v[0]), "pct": _plain(v[1])}
-            for k, v in self._event.facts.items() if k[0] == "rebate"
-        ]
+        """Rebates on offer, one entry per level: ``[{supplier, basis, threshold, pct}, ...]``. ``basis`` is units or spend."""
+        facts = self._event.facts
+        found = [(k[1], "units", v[0], v[1]) for k, v in facts.items() if k[0] == "rebate"]
+        found += [(k[1], k[2], k[3], v) for k, v in facts.items() if k[0] == "rebate_tier"]
+        return [{"supplier": s, "basis": basis, "threshold": _plain(at), "pct": _plain(pct)}
+                for s, basis, at, pct in sorted(found)]
 
     def solve_trace(self, max_cost: Optional[float] = None) -> dict:
         """

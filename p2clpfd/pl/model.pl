@@ -3,8 +3,11 @@
        parts/1, suppliers/1, quoted/2, qualified/2, disqualified/3,
        qty_bounds/5, unit_price/4, price_tiers/3, min_count/2, max_count/2,
        step_of/2, total_demand/1, periods/1, horizon/2,
-       compile/4, solve_model/2, award_lines/3, award_total/3, award_violation/2,
-       supplier_units/3, share_units/2, landed/4, region_of/3, must_award/2,
+       solve_model/2, award_lines/3, award_total/3, award_violation/2,
+       cross_violation/2, supplier_units/3, share_units/2, supplier_spend/3, total_spend/2,
+       group_spend/3, group_has/2, suppliers_used/2, rebate_level/4, rebate_earned/4,
+       landed/4, region_of/3, must_award/2,
+       bundle/3, bundle_bounds/6, offer_price/5,
        money/2, pct/2
    ]).
 
@@ -26,6 +29,8 @@ million of the whole (5% = 50000), so 33.3% is exact too.
 :- use_module(library(pairs)).
 :- use_module(library(assoc)).
 :- use_module(library(error)).
+:- use_module(library(solution_sequences)).
+:- use_module(block).
 :- use_module(alloc).
 
 :- dynamic
@@ -51,6 +56,17 @@ million of the whole (5% = 50000), so 33.3% is exact too.
     fx_rate/2,            % Region, Ppm
     logistics_cost/2,     % Region, Money per unit
     rebate/3,             % Supplier, Units, Ppm
+    rebate_tier/4,        % Supplier, units|spend, From, Ppm
+    spend_cap/2,          % Supplier, Money
+    spend_share_cap/2,    % Supplier, Ppm of the award's spend
+    min_total_award/2,    % Supplier, Money: nothing, or at least this
+    max_total_suppliers/1,% N
+    supplier_group/2,     % Supplier, Group
+    group_share_min/2,    % Group, Ppm of the award's spend
+    group_share_max/2,    % Group, Ppm of the award's spend
+    bundle_cost/4,        % Supplier, Bundle, Part, Money
+    bundle_moq/4,         % Supplier, Bundle, Part, Units
+    bundle_fixed/4,       % Supplier, Bundle, Part, Money
     supplier_route/2,     % Supplier, Route
     route_capacity/2,     % Route, Units
     max_route_share/2,    % Route, Ppm
@@ -77,6 +93,9 @@ fact(F) :-
         route_capacity/2, max_route_share/2, otif/2, min_otif/1, lead_time/3,
         max_lead_time/2, certification/2, required_cert/2, period_demand/3,
         period_capacity/4, holding_cost/2, price_shift/3, model_gap/1, ignore_portfolio/0,
+        rebate_tier/4, spend_cap/2, spend_share_cap/2, min_total_award/2,
+        max_total_suppliers/1, supplier_group/2, group_share_min/2, group_share_max/2,
+        bundle_cost/4, bundle_moq/4, bundle_fixed/4,
         money_scale/1]),
     functor(F, N, A).
 
@@ -132,8 +151,10 @@ forall_keep(I, N, F, K) :- arg(I, F, X), arg(I, K, X), I1 is I+1, forall_keep(I1
 %% ------------------------------------------------------------------ %%
 
 parts(Ps) :- findall(P, demand(P,_), L), sort(L, Ps).
-suppliers(Ss) :- findall(S, ( cost(S,_,_) ; tier(S,_,_,_) ), L), sort(L, Ss).
-quoted(S, P) :- ( cost(S,P,_) -> true ; tier(S,P,_,_) -> true ).
+suppliers(Ss) :- findall(S, ( cost(S,_,_) ; tier(S,_,_,_) ; bundle_cost(S,_,_,_) ), L), sort(L, Ss).
+quoted(S, P) :- ( alone(S, P) -> true ; bundle_cost(S,_,P,_) -> true ).
+%  A price that does not depend on winning other parts.
+alone(S, P) :- ( cost(S,P,_) -> true ; tier(S,P,_,_) -> true ).
 
 %! disqualified(+Part, +Supplier, -Reason) is nondet.
 %  Gates remove a supplier before price is looked at. No record counts as
@@ -165,15 +186,26 @@ periods(Ts) :- findall(T, period_demand(_,T,_), L), sort(L, Ts).
 %! qty_bounds(+Supplier, +Part, +Demand, -Lo, -Hi) is det.
 %  Smallest and largest non-zero award the pair's own rules allow.
 qty_bounds(S, P, D, Lo, Hi) :-
-    findall(L, lower(S, P, D, L), Ls), max_list([1|Ls], Lo),
+    findall(L, ( moq(S, P, L) ; lower(S, P, D, L) ), Ls), max_list([1|Ls], Lo),
     findall(H, upper(S, P, D, H), Hs), min_list([D|Hs], Hi).
 
-lower(S, P, _, Q) :- moq(S, P, Q).
 lower(S, P, D, Q) :- share_min(P, S, Ppm), Q is -((-Ppm*D) div 1000000).
 lower(_, P, D, Q) :- min_award(P, Ppm), Q is -((-Ppm*D) div 1000000).
 lower(S, P, _, Q) :- at_least(P, S, Q).
 upper(S, P, _, Q) :- capacity(S, P, Q).
 upper(S, P, D, Q) :- share_max(P, S, Ppm), Q is (Ppm*D) // 1000000.
+
+%! bundle(?Supplier, ?Name, -Parts) is nondet.
+%  Prices that hold only if the supplier wins every one of these parts.
+bundle(S, B, Ps) :- setof(P, C^bundle_cost(S, B, P, C), Ps).
+
+%! bundle_bounds(+Supplier, +Bundle, +Part, +Demand, -Lo, -Hi) is det.
+%  A bundle covers all of a part unless its row says how little will do.
+%  The minimum order of the supplier's other quote does not apply to it.
+bundle_bounds(S, B, P, D, Lo, Hi) :-
+    ( bundle_moq(S, B, P, M) -> true ; M = D ),
+    findall(L, lower(S, P, D, L), Ls), max_list([1,M|Ls], Lo),
+    findall(H, upper(S, P, D, H), Hs), min_list([D|Hs], Hi).
 
 %  A minimum share (or an explicit at_least) is a promise to the supplier:
 %  they are in the award. A minimum order only applies if they are.
@@ -203,10 +235,17 @@ price_tiers(S, P, Tiers) :-
         ( Ts = [F1-_|_], F1 > 1, cost(S, P, C0) -> Tiers = [0-C0|Ts] ; Tiers = Ts )
     ).
 
-landed(S, P, Raw, Price) :-
+%! offer_price(+Supplier, +Part, +Offer, +Units, -Price) is semidet.
+%  Offer is b(Bundle), or a period (1 when there are none) for a plain quote.
+offer_price(S, P, b(B), _, Price) :- !, bundle_cost(S, B, P, Raw), landed(b(B), S, P, Raw, Price).
+offer_price(S, P, _, Q, Price) :- unit_price(S, P, Q, Price).
+
+landed(S, P, Raw, Price) :- landed(1, S, P, Raw, Price).
+%  A trial discount is on the plain quote: a bundle keeps its price.
+landed(Offer, S, P, Raw, Price) :-
     region_of(S, Fx, Log),
     ( noncost_adjustment(S, Adj0) -> true ; Adj0 = 0 ),
-    ( price_shift(S, P, Off) -> Adj is Adj0 - Off ; Adj = Adj0 ),
+    ( integer(Offer), price_shift(S, P, Off) -> Adj is Adj0 - Off ; Adj = Adj0 ),
     (   Fx =:= 1000000 -> Price is Raw + Log + Adj
     ;   Price is (Raw*Fx) rdiv 1000000 + Log + Adj
     ).
@@ -218,7 +257,21 @@ region_of(S, Fx, Log) :-
     ).
 
 %% ------------------------------------------------------------------ %%
-%%  Compiling to blocks and rows                                       %%
+%%  Rebates                                                            %%
+%% ------------------------------------------------------------------ %%
+
+%! rebate_level(?Supplier, -Basis, -From, -Ppm) is nondet.
+%  From this many units, or this much spend, the whole bill is this much less.
+rebate_level(S, units, At, Ppm) :- rebate(S, At, Ppm), Ppm > 0.
+rebate_level(S, Basis, At, Ppm) :- rebate_tier(S, Basis, At, Ppm), Ppm > 0.
+
+%! rebate_earned(+Supplier, +Units, +Spend, -Ppm): the best level reached.
+rebate_earned(S, U, Sp, Ppm) :-
+    findall(X, ( rebate_level(S, Basis, At, X), ( Basis == units -> U >= At ; Sp >= At ) ), Xs),
+    max_list([0|Xs], Ppm).
+
+%% ------------------------------------------------------------------ %%
+%%  Compiling to the optimizer's terms                                 %%
 %% ------------------------------------------------------------------ %%
 
 %! horizon(-Kind, -Periods): `single`, or `multi` when the caller asks for
@@ -226,36 +279,65 @@ region_of(S, Fx, Log) :-
 horizon(single, [1]).
 horizon(multi, Ts) :- periods(Ts), Ts = [_|_].
 
-%! compile(+Kind, +Parts, +Rebates, -Problem) is semidet.
+%! compile(+Kind, +Parts, +Picks, -Problem) is semidet.
 %
-%  Rebates = [Supplier-State, ...] with State `earned`, `open` or `no`.
-%  Problem = problem(Blocks, Rows, NClasses, Scale, Constant): real cost in
-%  money units is (block cost + Constant) / Scale. Fails when some part has
-%  no legal award at all by its own rules.
-compile(Kind, Parts, Rebates, problem(Blocks, Rows, NC, Scale, Const)) :-
+%  Picks = [pick(Supplier, Part, Offer), ...] says how a supplier who must be
+%  awarded a part wins it, where they have more than one way to.
+%  Problem = problem(Event, Scale, Constant, Offers): real cost in money units
+%  is (event cost + Constant) / Scale. Offers names the Supplier-Offer behind
+%  every entry of every block. Fails when some part has no legal award at all by its own rules.
+%
+%  Prices go in as spend, before rebates: that is what caps on spend count
+%  and what a rebate is taken off.
+compile(Kind, Parts, Picks, problem(event(Blocks, Rows, Sws, Packs, NC, Unit, MaxOn), Scale, Const, Offers)) :-
     suppliers(Ss),
     horizon(Kind, Ts),
     length(Ss, NS), length(Ts, NT),
     NC is max(1, NS*NT),
-    findall(S-I, nth0(I, Ss, S), SI0), list_to_assoc(SI0, SI),
-    maplist(raw_block(Kind, Ts, Ss, NS, Rebates), Parts, Raws, Consts),
-    common_scale(Raws, Consts, Scale),
-    maplist(final_block(Scale), Raws, Blocks),
+    findall(S-I, nth1(I, Ss, S), SI0), list_to_assoc(SI0, SI),
+    findall(S-B, live_bundle(Kind, Parts, Picks, S, B), Live),
+    maplist(raw_block(Kind, Ts, Ss, NS, Live, Picks), Parts, Raws, Consts),
+    common_scale(Raws, Consts, Money),
+    maplist(final_block(Money), Raws, Blocks0),
+    maplist(offers_of, Raws, Offers),
+    findall(D, ( rebate_level(_,_,_,Ppm), K is (1000000-Ppm) rdiv 1000000, D is denominator(K) ), Ds),
+    foldl(common_multiple, Ds, 1, Unit),
+    Scale is Money*Unit,
     sum_rationals(Consts, 0, C0), Const is C0*Scale,
-    ( ignore_portfolio -> Rows = []
-    ; findall(R, rule_row(Kind, Ts, NS, SI, Rebates, R), Rows) ).
+    (   ignore_portfolio
+    ->  Rows = [], Sws = [], Packs = [], MaxOn = inf, Blocks = Blocks0
+    ;   J = j(SI, NS, NT, NC),
+        findall(R, rule_row(J, Money, R), Rows),
+        findall(W, switch(J, Money, Unit, W), Sws),
+        ( max_total_suppliers(MaxOn) -> true ; MaxOn = inf ),
+        packs(Live, Parts, Offers, Packs),
+        foldl(even_out(Parts, Offers), Live, Blocks0, Blocks)
+    ).
 
 sum_rationals([], S, S).
 sum_rationals([X|Xs], S0, S) :- S1 is S0+X, sum_rationals(Xs, S1, S).
 
-raw_block(single, _, Ss, _, Reb, P, raw(P,D,NMin,NMax,Es,[]), 0) :-
+%  A bundle that can be won: every part is being bought, and there is an offer
+%  on each that the part's own rules allow.
+live_bundle(single, Parts, Picks, S, B) :-
+    bundle(S, B, Ps),
+    (   ignore_portfolio                             % each part on its own terms
+    ->  \+ ( member(P, Ps), memberchk(P, Parts), \+ bundle_part(S, B, Picks, P) )
+    ;   \+ ( member(P, Ps), \+ ( memberchk(P, Parts), bundle_part(S, B, Picks, P) ) )
+    ).
+bundle_part(S, B, Picks, P) :-
+    demand(P, D), qualified(P, S),
+    ( step_of(P, Step) -> true ; Step = 0 ),
+    raw_offer(S, P, D, 1, Step, [S-B], Picks, re(_,_,_,_,_-b(B))), !.
+
+raw_block(single, _, Ss, _, Live, Picks, P, raw(P,D,NMin,NMax,Es,[],0), 0) :-
     demand(P, D),
     min_count(P, NMin), max_count(P, NMax),
     ( step_of(P, Step) -> true ; Step = 0 ),
     findall(E, ( nth1(J, Ss, S), quoted(S, P), qualified(P, S),
-                 raw_entry(S, P, D, J, Step, Reb, E) ), Es),
-    \+ ( member(S, Ss), must_award(S, P), quoted(S, P), \+ usable(S, P, D) ).
-raw_block(multi, Ts, Ss, NS, Reb, P, raw(P,D,0,1000,Es,Nested), Const) :-
+                 raw_offer(S, P, D, J, Step, Live, Picks, E) ), Es),
+    \+ ( must_win(S, P), \+ ( nth1(J, Ss, S), member(re(J,_,_,_,_), Es) ) ).
+raw_block(multi, Ts, Ss, NS, _, _, P, raw(P,D,0,1000,Es,Nested,H), Const) :-
     findall(U-Q, ( nth1(U, Ts, T), period_demand(P, T, Q) ), UQ),
     pairs_values(UQ, Qs), sum_list(Qs, D),
     ( holding_cost(P, H) -> true ; H = 0 ),
@@ -263,53 +345,59 @@ raw_block(multi, Ts, Ss, NS, Reb, P, raw(P,D,0,1000,Es,Nested), Const) :-
     length(Ts, NT), Last is NT - 1,
     findall(U-Max, ( between(1, Last, U),
                      findall(Q, ( member(V-Q, UQ), V > U ), L), sum_list(L, Max) ), Nested),
-    findall(E, ( nth1(U, Ts, T), nth1(I, Ss, S), quoted(S, P), qualified(P, S),
+    findall(E, ( nth1(U, Ts, T), nth1(I, Ss, S), alone(S, P), qualified(P, S),
                  J is (U-1)*NS + I,
-                 period_entry(S, P, T, U, H, D, J, Reb, E) ), Es).
+                 period_entry(S, P, T, U, D, J, E) ), Es).
 
-usable(S, P, D) :- qualified(P, S), qty_bounds(S, P, D, Lo, Hi), Lo =< Hi.
+must_win(S, P) :- distinct(S, ( share_min(P, S, _) ; at_least(P, S, _) )), must_award(S, P), quoted(S, P).
 
-%  re(Class, Period, Zero, [r(Lo,Hi,Price,Fixed), ...]) with rational money.
-raw_entry(S, P, D, J, Step, Reb, re(J,1,Z,Ms)) :-
-    qty_bounds(S, P, D, Lo, Hi),
-    Lo =< Hi,
-    ( must_award(S, P) -> Z = nz ; Z = z ),
-    ( fixed_cost(S, P, F0) -> true ; F0 = 0 ),
-    discount(S, Reb, K),
-    Fixed is F0*K,
-    price_tiers(S, P, Tiers),
-    tier_modes(Tiers, S, P, K, Lo, Hi, Fixed, Ms0),
+%  re(Class, Period, Zero, [r(Lo,Hi,Price,Fixed), ...], Offer), rational money.
+raw_offer(S, P, D, J, Step, Live, Picks, re(J,1,Z,Ms,S-Offer)) :-
+    (   alone(S, P), Offer = 1,
+        qty_bounds(S, P, D, Lo, Hi), Lo =< Hi,
+        ( fixed_cost(S, P, F) -> true ; F = 0 ),
+        price_tiers(S, P, Tiers)
+    ;   member(S-B, Live), bundle_cost(S, B, P, C), Offer = b(B),
+        bundle_bounds(S, B, P, D, Lo, Hi), Lo =< Hi,
+        ( bundle_fixed(S, B, P, F) -> true ; F = 0 ),
+        Tiers = [0-C]
+    ),
+    (   memberchk(pick(S,P,Pick), Picks) -> Offer = Pick, Z = nz
+    ;   Z = z
+    ),
+    tier_modes(Tiers, Offer, S, P, Lo, Hi, F, Ms0),
     grid_modes(Step, D, Ms0, Ms),
     Ms \== [].
 
-period_entry(S, P, T, U, H, D, J, Reb, re(J,U,z,Ms)) :-
+%! picks(+Kind, +Parts, -Picks) is nondet.
+%  One way for every supplier who must win a part to win it.
+picks(multi, _, []).
+picks(single, Parts, Picks) :-
+    findall(S-P, ( member(P, Parts), must_win(S, P) ), SP),
+    maplist(pick_offer, SP, Picks).
+pick_offer(S-P, pick(S,P,Offer)) :-
+    ( alone(S, P), Offer = 1 ; bundle_cost(S, B, P, _), Offer = b(B) ).
+
+period_entry(S, P, T, U, D, J, re(J,U,z,Ms,S-T)) :-
     ( moq(S, P, M) -> Lo is max(1, M) ; Lo = 1 ),
     ( period_capacity(S, P, T, C) -> Hi is min(C, D)
     ; capacity(S, P, C) -> Hi is min(C, D)
     ; Hi = D ),
     Lo =< Hi,
-    discount(S, Reb, K),
     price_tiers(S, P, Tiers),
-    tier_modes(Tiers, S, P, K, Lo, Hi, 0, Ms0),
-    Off is U*H, maplist(cheaper_by(Off), Ms0, Ms),
+    tier_modes(Tiers, T, S, P, Lo, Hi, 0, Ms),
     Ms \== [].
 
-discount(S, Reb, K) :-
-    (   memberchk(S-St, Reb), St \== no, rebate(S, _, Ppm)
-    ->  K is (1000000 - Ppm) rdiv 1000000
-    ;   K = 1
-    ).
-
 tier_modes([], _, _, _, _, _, _, []).
-tier_modes([F-C|Ts], S, P, K, Lo, Hi, Fixed, Ms) :-
+tier_modes([F-C|Ts], O, S, P, Lo, Hi, Fixed, Ms) :-
     ( Ts = [N-_|_] -> Top is min(Hi, N-1) ; Top = Hi ),
     Bot is max(Lo, F),
     (   Bot =< Top
-    ->  landed(S, P, C, L), Pr is L*K,
+    ->  landed(O, S, P, C, Pr),
         Ms = [r(Bot,Top,Pr,Fixed)|Ms1]
     ;   Ms = Ms1
     ),
-    tier_modes(Ts, S, P, K, Lo, Hi, Fixed, Ms1).
+    tier_modes(Ts, O, S, P, Lo, Hi, Fixed, Ms1).
 
 %  An award step of 5% on 333 units is 16.65: a level is allowed at either
 %  whole unit next to it, and the part still totals exactly.
@@ -327,73 +415,157 @@ grid_modes(Step, D, Ms0, Ms) :-
 %  Smallest factor that makes every price an integer, divided by whatever
 %  they all share: smaller numbers, and a coarser grid of possible totals.
 common_scale(Raws, Consts, Scale) :-
-    findall(V, ( member(raw(_,_,_,_,Es,_), Raws), member(re(_,_,_,Ms), Es),
-                 member(r(_,_,P,F), Ms), ( V = P ; V = F ) ), Vs0),
+    findall(V, ( member(raw(_,_,_,_,Es,_,H), Raws),
+                 ( V = H ; member(re(_,_,_,Ms,_), Es), member(r(_,_,P,F), Ms), ( V = P ; V = F ) ) ), Vs0),
     append(Consts, Vs0, Vs1), sort(Vs1, Vs),
     foldl(common_denominator, Vs, 1, Lcm),
     foldl(common_divisor(Lcm), Vs, 0, Gcd),
     ( Gcd =< 1 -> Scale = Lcm ; Scale is Lcm rdiv Gcd ).
 
-final_block(Scale, raw(P,D,A,Z,Es0,Ne), block(P,D,A,Z,Es,Ne)) :-
+final_block(Scale, raw(P,D,A,Z,Es0,Ne,H0), block(P,D,A,Z,Es,Ne,H)) :-
+    H is H0*Scale,
     maplist(final_entry(Scale), Es0, Es).
-final_entry(Scale, re(J,T,Z,Ms0), E) :-
+final_entry(Scale, re(J,T,Z,Ms0,_), E) :-
     maplist(scaled_mode(Scale), Ms0, Ms),
     entry(J, T, Z, Ms, E, true).
+offers_of(raw(_,_,_,_,Es,_,_), Os) :- maplist(arg(5), Es, Os).
+
+%% ---- bundles ----
+
+%  Bundles that share a part are decided together.
+packs([], _, _, []) :- !.
+packs(Live, Parts, Offers, Packs) :-
+    findall(Is-[bundle(Ats)],
+            ( member(S-B, Live), bundle(S, B, Ps), bundle_at(Ps, S, B, Parts, Offers, Ats),
+              findall(I, member(at(I,_,_), Ats), Is0), sort(Is0, Is) ),
+            Sets),
+    foldl(join_pack, Sets, [], Joined),
+    findall(pack(Is, Bns), member(Is-Bns, Joined), Packs).
+
+%  Rivals: the same supplier's other offers on the part.
+bundle_at(Ps, S, B, Parts, Offers, Ats) :-
+    findall(at(I,E,Rv),
+            ( member(P, Ps), nth1(I, Parts, P), nth1(I, Offers, Os), nth1(E, Os, S-b(B)),
+              findall(R, ( nth1(R, Os, S-O), O \== b(B) ), Rv) ),
+            Ats).
+
+join_pack(Is-Bns, Packs0, [Js-Cns|Rest]) :-
+    partition(shares_part(Is), Packs0, Hit, Rest),
+    pairs_keys_values(Hit, Iss, Bss),
+    append([Is|Iss], Js0), sort(Js0, Js), append([Bns|Bss], Cns).
+shares_part(Is, Js-_) :- member(I, Is), memberchk(I, Js), !.
+
+%! even_out(+Parts, +Offers, +Bundle, +Blocks0, -Blocks) is det.
+%  Only the total of a bundle matters, not how the supplier spread it over the
+%  parts. Spreading it like the prices it competes with keeps one cheap part
+%  from being picked alone while bounds are computed, which makes them tight.
+even_out(Parts, Offers, S-B, Blocks0, Blocks) :-
+    bundle(S, B, Ps),
+    bundle_at(Ps, S, B, Parts, Offers, Ats),
+    (   maplist(whole_part(Blocks0, Offers, S), Ats, Costs, Refs),
+        sum_list(Refs, Ref), Ref > 0
+    ->  sum_list(Costs, Total),
+        spread_cost(Ats, Refs, Ref, Total, Total, Blocks0, Blocks)
+    ;   Blocks = Blocks0
+    ).
+whole_part(Blocks, Offers, S, at(I,E,_), Cost, Ref) :-
+    nth1(I, Blocks, block(_,D,_,_,Es,_,_)), nth1(I, Offers, Os),
+    nth1(E, Es, e(_,_,_,[m(D,D,P,F)],_,_,_,_)),
+    Cost is P*D + F, Cost >= 0,
+    findall(V, ( nth1(K, Es, e(_,_,_,[_|_],_,_,R,Bs)), nth1(K, Os, S1-O), S1 \== S, integer(O), V is R*D + Bs ), Vs),
+    ( Vs == [] -> Ref = Cost ; min_list(Vs, Ref) ),
+    Ref >= 0.
+spread_cost([], _, _, _, _, Bs, Bs).
+spread_cost([at(I,E,_)|Ats], [R|Rs], Ref, Total, Left, Bs0, Bs) :-
+    ( Ats == [] -> C = Left ; C is Total*R // Ref ),
+    Left1 is Left - C,
+    nth1(I, Bs0, block(Id,D,A,Z,Es0,Ne,H), Others),
+    nth1(E, Es0, e(J,T,Zr,[m(D,D,_,_)],_,_,_,_), Es1),
+    P is C // D, F is C mod D,
+    entry(J, T, Zr, [m(D,D,P,F)], En, true),
+    nth1(E, Es, En, Es1),
+    nth1(I, Bs1, block(Id,D,A,Z,Es,Ne,H), Others),
+    spread_cost(Ats, Rs, Ref, Total, Left1, Bs1, Bs).
 
 %% ---- rules that span parts ----
 
-rule_row(Kind, Ts, NS, SI, _, row(le, Cap, Cs)) :-
-    global_capacity(S, Cap), get_assoc(S, SI, I),
-    per_period(Kind, Ts, NS, [I], Cs).
-rule_row(_, Ts, NS, SI, _, row(le, Cap, Cs)) :-
-    max_global_share(S, Ppm), get_assoc(S, SI, I),
-    share_units(Ppm, Cap), all_periods(Ts, NS, [I], Cs).
-rule_row(Kind, Ts, NS, SI, _, row(le, Cap, Cs)) :-
-    route_capacity(R, Cap), route_members(R, SI, Is),
-    per_period(Kind, Ts, NS, Is, Cs).
-rule_row(_, Ts, NS, SI, _, row(le, Cap, Cs)) :-
-    max_route_share(R, Ppm), route_members(R, SI, Is),
-    share_units(Ppm, Cap), all_periods(Ts, NS, Is, Cs).
-rule_row(_, Ts, NS, SI, Reb, row(ge, Min, Cs)) :-
-    member(S-earned, Reb), rebate(S, Min, _), get_assoc(S, SI, I),
-    all_periods(Ts, NS, [I], Cs).
+%  Row bounds are whole numbers: what a rule allows is rounded inward.
+rule_row(J, _, row(capacity(S,U), le, Cap, Ws, Cs)) :-
+    global_capacity(S, Cap), supplier_at(J, S, I), in_period(J, U, [I], Cs), ones(Cs, Ws).
+rule_row(J, _, row(share(S), le, Cap, Ws, Cs)) :-
+    max_global_share(S, Ppm), supplier_at(J, S, I),
+    share_units(Ppm, Cap), all_periods(J, [I], Cs), ones(Cs, Ws).
+rule_row(J, _, row(route(R,U), le, Cap, Ws, Cs)) :-
+    route_capacity(R, Cap), route_members(J, R, Is), in_period(J, U, Is, Cs), ones(Cs, Ws).
+rule_row(J, _, row(route_share(R), le, Cap, Ws, Cs)) :-
+    max_route_share(R, Ppm), route_members(J, R, Is),
+    share_units(Ppm, Cap), all_periods(J, Is, Cs), ones(Cs, Ws).
+rule_row(J, Money, row(spend(S), le, Cap, Ws, none)) :-
+    spend_cap(S, Most), supplier_at(J, S, I),
+    Cap is floor(Most*Money), all_periods(J, [I], Cs), J = j(_,_,_,NC), spend_ones(Cs, NC, Ws).
+rule_row(J, _, row(spend_share(S), le, 0, Ws, none)) :-
+    spend_share_cap(S, Ppm), Ppm < 1000000, supplier_at(J, S, I), part_of_spend(J, [I], Ppm, Ws).
+rule_row(J, _, row(group_max(Gr), le, 0, Ws, none)) :-
+    group_share_max(Gr, Ppm), Ppm < 1000000, group_members(J, Gr, Is), part_of_spend(J, Is, Ppm, Ws).
+rule_row(J, _, row(group_min(Gr), ge, 0, Ws, none)) :-
+    group_share_min(Gr, Ppm), Ppm > 0, group_members(J, Gr, Is), part_of_spend(J, Is, Ppm, Ws).
 
 share_units(Ppm, Cap) :- total_demand(T), Cap is (Ppm*T) // 1000000.
-route_members(R, SI, Is) :-
+supplier_at(j(SI,_,_,_), S, I) :- get_assoc(S, SI, I).
+route_members(j(SI,_,_,_), R, Is) :-
     findall(I, ( supplier_route(S, R), get_assoc(S, SI, I) ), Is), Is \== [].
-all_periods(Ts, NS, Is, Cs) :-
-    findall(C, ( nth0(U, Ts, _), member(I, Is), C is U*NS + I + 1 ), Cs).
-per_period(_, Ts, NS, Is, Cs) :-
-    nth0(U, Ts, _), findall(C, ( member(I, Is), C is U*NS + I + 1 ), Cs).
+group_members(j(SI,_,_,_), G, Is) :-
+    findall(I, ( supplier_group(S, G), get_assoc(S, SI, I) ), Is).
+all_periods(j(_,NS,NT,_), Is, Cs) :-
+    findall(C, ( between(1, NT, U), member(I, Is), C is (U-1)*NS + I ), Cs).
+in_period(j(_,NS,NT,_), U, Is, Cs) :-
+    between(1, NT, U), findall(C, ( member(I, Is), C is (U-1)*NS + I ), Cs).
+ones(Cs, Ws) :- findall(C-1, member(C, Cs), Ws).
+spend_ones(Cs, NC, Ws) :- findall(I-1, ( member(C, Cs), I is NC + C ), Ws).
+
+%  Their spend less this fraction of everyone's spend.
+part_of_spend(J, Is, Ppm, Ws) :-
+    J = j(_,_,_,NC),
+    G is gcd(Ppm, 1000000), Num is Ppm // G, Den is 1000000 // G,
+    all_periods(J, Is, Cs),
+    findall(I-W, ( between(1, NC, C), I is NC + C,
+                   ( memberchk(C, Cs) -> W is Den - Num ; W is -Num ), W =\= 0 ), Ws).
+
+%! switch(+J, +Money, +Unit, -Switch) is nondet.
+%  Suppliers whose terms or obligations depend on their total.
+switch(J, Money, Unit, sw(Js, 0, Hi, Lv)) :-
+    J = j(SI,_,_,_), gen_assoc(S, SI, I),
+    findall(At-(Basis-Ppm), rebate_level(S, Basis, At, Ppm), Rs0), keysort(Rs0, Rs),
+    ( min_total_award(S, Min), Min > 0 -> Least is ceiling(Min*Money), Off = true
+    ; Least = 0, ( max_total_suppliers(_) -> Off = true ; Off = false ) ),
+    ( Rs \== [] -> true ; Off == true ),
+    all_periods(J, [I], Js),
+    findall(lv(on,U,Sp,F),
+            ( member(At-(Basis-Ppm), Rs), F is (1000000 - Ppm)*Unit // 1000000,
+              ( Basis == units -> U = At, Sp = Least ; U = 0, Sp is max(Least, ceiling(At*Money)) ) ), Ups),
+    ( Off == true -> Lv = [lv(off,0,0,Unit),lv(on,0,Least,Unit)|Ups] ; Lv = [lv(on,0,Least,Unit)|Ups] ),
+    length(Lv, N), Hi is N - 1.
 
 %% ------------------------------------------------------------------ %%
-%%  Solving, including rebates                                         %%
+%%  Solving                                                            %%
 %% ------------------------------------------------------------------ %%
 
 %! solve_model(+Options, -Result) is det.
 %
 %  Options: kind(single|multi), parts(Ps), deadline(T), max_cost(Money).
-%  Result = award(Status, Cost, Bound, [Part-[Supplier-[Period-Q,...],...],...])
+%  Result = award(Status, Cost, Bound, [Part-[Supplier-[Offer-Q,...],...],...])
 %         | infeasible | unknown(Bound).
 %  Status is `optimal` or `feasible`; Cost and Bound are rational money.
-%
-%  A rebate is a jump in the objective: reach the volume and the whole
-%  spend is discounted. Leave it `open` and the discount is assumed without
-%  the volume, which can only be too cheap: a valid bound. If the answer
-%  happens to reach the volume it is right as it stands; otherwise split
-%  into "reach it" and "pay full price".
+%  Offer is b(Bundle), or the period (1 when there are none).
 solve_model(Options, Result) :-
     ( memberchk(kind(Kind), Options) -> true ; Kind = single ),
     ( memberchk(parts(Ps), Options) -> true ; all_parts(Kind, Ps) ),
     ( memberchk(deadline(DL), Options) -> true ; DL = inf ),
-    ( model_gap(Gap) -> true ; Gap = 1.0e-6 ),
-    % Without the rules that span parts nothing holds an award to a rebate's
-    % volume, so callers that ignore them ask only whether an award exists.
-    findall(S-open, ( \+ ignore_portfolio, rebate(S,_,Ppm), Ppm > 0 ), Reb0), sort(Reb0, Reb),
+    ( memberchk(any_award, Options) -> Gap = inf ; model_gap(Gap) -> true ; Gap = 1.0e-6 ),
     ( memberchk(max_cost(Max), Options) -> true ; Max = inf ),
-    S0 = inc(none, none, Max),
-    rebate_search([Reb], Kind, Ps, DL-Gap, S0, inf, Bound),
-    S0 = inc(Cost, Award, _),
+    S = inc(none, none, Max, inf),
+    forall(picks(Kind, Ps, Picks), solve_picks(Kind, Ps, Picks, DL, Gap, S)),
+    S = inc(Cost, Award, _, Bound),
     (   Cost == none
     ->  ( Bound == inf -> Result = infeasible ; Result = unknown(Bound) )
     ;   ( Bound == inf ; Bound >= Cost )
@@ -404,61 +576,50 @@ solve_model(Options, Result) :-
 all_parts(single, Ps) :- parts(Ps).
 all_parts(multi, Ps) :- findall(P, period_demand(P,_,_), L), sort(L, Ps).
 
-rebate_search([], _, _, _, _, B, B).
-rebate_search([Reb|Queue], Kind, Ps, DL-Gap, S, B0, B) :-
-    (   compile(Kind, Ps, Reb, problem(Blocks,Rows,NC,Scale,Const))
+solve_picks(Kind, Ps, Picks, DL, Gap, S) :-
+    (   \+ ( Gap == inf, arg(1, S, C0), C0 \== none ),
+        compile(Kind, Ps, Picks, problem(Event, Scale, Const, Offers))
     ->  cutoff(S, Scale, Const, Cut),
-        optimize(Blocks, Rows, NC, [deadline(DL), cutoff(Cut), gap(Gap)], R),
-        rebate_node(R, Reb, Kind, Scale, Const, NC, Blocks, S, Kids, B0, B1)
-    ;   Kids = [], B1 = B0
-    ),
-    append(Kids, Queue, Queue1),
-    rebate_search(Queue1, Kind, Ps, DL-Gap, S, B1, B).
-
-%  Costs strictly below the best so far, or at most max_cost.
-cutoff(inc(none,_,inf), _, _, inf) :- !.
-cutoff(inc(none,_,Max), Scale, Const, C) :- !, C is floor(Max*Scale - Const) + 1.
-cutoff(inc(Best,_,_), Scale, Const, C) :- C is ceiling(Best*Scale - Const).
-
-rebate_node(infeasible, _, _, _, _, _, _, _, [], B, B).
-rebate_node(unknown(LB), _, _, Scale, Const, _, _, _, [], B0, B) :-
-    V is (LB + Const) rdiv Scale, min_bound(B0, V, B).
-rebate_node(optimal(C,Sol), Reb, Kind, Scale, Const, _, Blocks, S, Kids, B0, B) :-
-    rebate_done(C, C, Sol, Reb, Kind, Scale, Const, Blocks, S, Kids, B0, B).
-rebate_node(feasible(C,LB,Sol), Reb, Kind, Scale, Const, _, Blocks, S, Kids, B0, B) :-
-    rebate_done(C, LB, Sol, Reb, Kind, Scale, Const, Blocks, S, Kids, B0, B).
-
-rebate_done(C, LB, Sol, Reb, Kind, Scale, Const, Blocks, S, Kids, B0, B) :-
-    award_terms(Kind, Blocks, Sol, Award),
-    award_total(Kind, Award, True),
-    S = inc(Best, _, Max),
-    (   ( Max == inf -> true ; True =< Max ), ( Best == none -> true ; True < Best )
-    ->  nb_setarg(1, S, True), nb_setarg(2, S, Award)
+        optimize(Event, [deadline(DL), cutoff(Cut), gap(Gap)], R),
+        note_result(R, Kind, Scale, Const, Offers, S)
     ;   true
-    ),
-    Low is (LB + Const) rdiv Scale,
-    Claimed is (C + Const) rdiv Scale,
-    (   True =< Claimed
-    ->  Kids = [],
-        ( LB < C -> min_bound(B0, Low, B) ; B = B0 )
-    ;   LB < C                                    % out of time already
-    ->  Kids = [], min_bound(B0, Low, B)
-    ;   open_rebate(Reb, Award, S1)
-    ->  B = B0,
-        maplist(settle(S1, earned), Reb, Yes),
-        maplist(settle(S1, no), Reb, No),
-        Kids = [Yes, No]
-    ;   throw(error(system_error(cost_mismatch(True, Claimed)), _))
     ).
 
-min_bound(inf, V, V) :- !.
-min_bound(A, B, V) :- V is min(A, B).
+%  Costs strictly below the best so far, or at most max_cost.
+cutoff(inc(none,_,inf,_), _, _, inf) :- !.
+cutoff(inc(none,_,Max,_), Scale, Const, C) :- !, C is floor(Max*Scale - Const) + 1.
+cutoff(inc(Best,_,_,_), Scale, Const, C) :- C is ceiling(Best*Scale - Const).
 
-%  The open rebate whose assumed discount is worth the most.
-open_rebate(Reb, Award, S) :-
-    findall(V-S0, ( member(S0-open, Reb), rebate(S0, Need, _),
-                    supplier_units(Award, S0, Q), Q > 0, Q < Need, V is -Q ), L),
-    keysort(L, [_-S|_]).
+%  Every award is priced again from the facts. A difference is a bug here.
+note_result(infeasible, _, _, _, _, _).
+note_result(unknown(LB), _, Scale, Const, _, S) :- note_bound(LB, Scale, Const, S).
+note_result(optimal(C,Sol), Kind, Scale, Const, Offers, S) :- note_award(C, Sol, Kind, Scale, Const, Offers, S).
+note_result(feasible(C,LB,Sol), Kind, Scale, Const, Offers, S) :-
+    note_bound(LB, Scale, Const, S), note_award(C, Sol, Kind, Scale, Const, Offers, S).
+
+note_bound(LB, Scale, Const, S) :-
+    V is (LB + Const) rdiv Scale, arg(4, S, B0),
+    ( B0 \== inf, B0 =< V -> true ; nb_setarg(4, S, V) ).
+note_award(C, Sol, Kind, Scale, Const, Offers, S) :-
+    award_terms(Offers, Sol, Award),
+    award_total(Kind, Award, True),
+    Claimed is (C + Const) rdiv Scale,
+    (   True =:= Claimed ; ignore_portfolio, True =< Claimed ), !,
+    nb_setarg(1, S, True), nb_setarg(2, S, Award).
+note_award(C, _, _, Scale, Const, _, _) :-
+    Claimed is (C + Const) rdiv Scale,
+    throw(error(system_error(cost_mismatch(Claimed)), _)).
+
+%  Everything one supplier bills, and what it is all together, before rebates.
+supplier_spend(Award, S, V) :- award_lines(single, Award, Ls), line_spend(Ls, S, V).
+total_spend(Award, V) :- award_lines(single, Award, Ls), line_spend(Ls, _, V).
+line_spend(Lines, S, V) :-
+    findall(X, ( member(line(_,S0,_,Q,U,F), Lines), \+ S0 \= S, X is Q*U + F ), Xs), sum_rationals(Xs, 0, V).
+group_has(G, S) :- supplier_group(S, G).
+group_spend(Award, G, V) :-
+    findall(X, ( supplier_group(S, G), supplier_spend(Award, S, X) ), Xs), sum_rationals(Xs, 0, V).
+suppliers_used(Award, N) :-
+    findall(S, ( member(_-Ls, Award), member(S-_, Ls) ), L), sort(L, Ss), length(Ss, N).
 
 supplier_units(Award, S, Q) :-
     findall(X, ( member(_-Ls, Award), member(S-Os, Ls), member(_-X, Os) ), Xs),
@@ -468,33 +629,26 @@ supplier_units(Award, S, Q) :-
 %%  From quantities back to the buyer's terms                          %%
 %% ------------------------------------------------------------------ %%
 
-award_terms(Kind, Blocks, Sol, Award) :-
-    suppliers(Ss), Names =.. [s|Ss], functor(Names, _, NS),
-    horizon(Kind, Ts), Pers =.. [t|Ts],
-    award_terms_(Blocks, Sol, Names, NS, Pers, Award).
-award_terms_([], [], _, _, _, []).
-award_terms_([block(P,_,_,_,Es,_)|Bs], [P-Xs|Ss], Names, NS, Pers, [P-Ls|Out]) :-
-    orders(Es, Xs, Names, NS, Pers, Os0),
-    keysort(Os0, Os), group_pairs_by_key(Os, Ls),
-    award_terms_(Bs, Ss, Names, NS, Pers, Out).
-orders([], [], _, _, _, []).
-orders([E|Es], [X|Xs], Names, NS, Pers, Os) :-
-    (   X =:= 0 -> Os = Os1
-    ;   arg(1, E, J), I is (J-1) mod NS + 1, U is (J-1) // NS + 1,
-        arg(I, Names, S), arg(U, Pers, T),
-        Os = [S-(T-X)|Os1]
-    ),
-    orders(Es, Xs, Names, NS, Pers, Os1).
+award_terms([], [], []).
+award_terms([Os|Oss], [P-Xs|Ss], [P-Ls|Out]) :-
+    orders(Os, Xs, L0), keysort(L0, L), group_pairs_by_key(L, Ls),
+    award_terms(Oss, Ss, Out).
+orders([], [], []).
+orders([S-O|Os], [X|Xs], L) :-
+    ( X =:= 0 -> L = L1 ; L = [S-(O-X)|L1] ),
+    orders(Os, Xs, L1).
 
 %! award_lines(+Kind, +Award, -Lines) is det.
-%  line(Part, Supplier, Period, Units, UnitPrice, Fixed), priced from the
+%  line(Part, Supplier, Offer, Units, UnitPrice, Fixed), priced from the
 %  facts and not from anything the optimizer computed.
 award_lines(Kind, Award, Lines) :-
-    findall(line(P,S,T,Q,U,F),
-            ( member(P-Ls, Award), member(S-Os, Ls), member(T-Q, Os),
-              unit_price(S, P, Q, U),
-              ( Kind == single, fixed_cost(S, P, F0) -> F = F0 ; F = 0 ) ),
+    findall(line(P,S,O,Q,U,F),
+            ( member(P-Ls, Award), member(S-Os, Ls), member(O-Q, Os),
+              offer_price(S, P, O, Q, U),
+              ( Kind == single, offer_fixed(S, P, O, F0) -> F = F0 ; F = 0 ) ),
             Lines).
+offer_fixed(S, P, b(B), F) :- !, bundle_fixed(S, B, P, F).
+offer_fixed(S, P, _, F) :- fixed_cost(S, P, F).
 
 award_total(Kind, Award, Total) :-
     award_lines(Kind, Award, Lines),
@@ -506,8 +660,9 @@ award_total(Kind, Award, Total) :-
 
 supplier_bill(Award, S-Vs, T0, T) :-
     sum_rationals(Vs, 0, V),
-    (   rebate(S, Need, Ppm), supplier_units(Award, S, Q), Q >= Need
-    ->  T is T0 + V*(1000000-Ppm) rdiv 1000000
+    (   rebate_level(S, _, _, _)
+    ->  supplier_units(Award, S, Q), rebate_earned(S, Q, V, Ppm),
+        T is T0 + V*(1000000-Ppm) rdiv 1000000
     ;   T is T0 + V
     ).
 
@@ -525,21 +680,44 @@ carrying(Award, Hold) :-
 award_violation(Award, demand(P)) :-
     demand(P, D), \+ ( memberchk(P-Ls, Award), part_units(Ls, D) ).
 award_violation(Award, pair(S,P,Q)) :-
-    member(P-Ls, Award), member(S-[_-Q], Ls), demand(P, D),
-    \+ ( qualified(P, S), qty_bounds(S, P, D, Lo, Hi), Q >= Lo, Q =< Hi ).
+    member(P-Ls, Award), member(S-[O-Q|More], Ls), demand(P, D),
+    \+ ( More == [], qualified(P, S), offer_bounds(S, P, O, D, Lo, Hi), Q >= Lo, Q =< Hi ).
 award_violation(Award, count(P,N)) :-
     member(P-Ls, Award), length(Ls, N), min_count(P, A), max_count(P, Z),
     ( N < A ; N > Z ).
 award_violation(Award, owed(S,P)) :-
-    member(P-Ls, Award), quoted(S0, P), S = S0, must_award(S, P),
-    \+ memberchk(S-_, Ls).
-award_violation(Award, supplier(S,Q)) :-
+    member(P-Ls, Award), must_win(S, P), \+ memberchk(S-_, Ls).
+award_violation(Award, V) :- cross_violation(Award, V).
+
+offer_bounds(S, P, b(B), D, Lo, Hi) :- !, bundle_bounds(S, B, P, D, Lo, Hi).
+offer_bounds(S, P, _, D, Lo, Hi) :- qty_bounds(S, P, D, Lo, Hi).
+
+%! cross_violation(+Award, -What) is nondet.
+%  The same for the rules that span parts.
+cross_violation(Award, supplier(S,Q)) :-
     ( global_capacity(S, Cap) ; max_global_share(S, Ppm), share_units(Ppm, Cap) ),
     supplier_units(Award, S, Q), Q > Cap.
-award_violation(Award, route(R,Q)) :-
+cross_violation(Award, route(R,Q)) :-
     ( route_capacity(R, Cap) ; max_route_share(R, Ppm), share_units(Ppm, Cap) ),
     findall(X, ( supplier_route(S, R), supplier_units(Award, S, X) ), Xs),
     sum_list(Xs, Q), Q > Cap.
+cross_violation(Award, spend(S,V)) :-
+    spend_cap(S, Cap), supplier_spend(Award, S, V), V > Cap.
+cross_violation(Award, spend_share(S)) :-
+    once(spend_share_cap(_, _)), total_spend(Award, T),
+    spend_share_cap(S, Ppm), supplier_spend(Award, S, V), V*1000000 > Ppm*T.
+cross_violation(Award, group_share(G)) :-
+    once(( group_share_min(_, _) ; group_share_max(_, _) )), total_spend(Award, T),
+    ( group_share_max(G, Ppm), group_spend(Award, G, V), V*1000000 > Ppm*T
+    ; group_share_min(G, Ppm), group_spend(Award, G, V), V*1000000 < Ppm*T ).
+cross_violation(Award, small_total(S,V)) :-
+    min_total_award(S, Min), supplier_spend(Award, S, V), V > 0, V < Min.
+cross_violation(Award, suppliers(N)) :-
+    max_total_suppliers(Max), suppliers_used(Award, N), N > Max.
+cross_violation(Award, bundle(S,B)) :-
+    member(_-Ls, Award), member(S-[b(B)-_], Ls),
+    bundle(S, B, Ps), member(P1, Ps),
+    \+ ( memberchk(P1-Ls1, Award), memberchk(S-[b(B)-_], Ls1) ).
 
 part_units(Ls, D) :-
     findall(Q, ( member(_-Os, Ls), member(_-Q, Os) ), Qs), sum_list(Qs, D).
@@ -560,9 +738,7 @@ pct(P, X) :- X is P rdiv 10000.
 any_or_same('*', _) :- !.
 any_or_same(X, X).
 add_carried(H, U-Q, C0, C) :- C is C0 + U*Q*H.
-cheaper_by(Off, r(A,B,X,F), r(A,B,Y,F)) :- Y is X - Off.
 common_denominator(V, L0, L) :- D is denominator(V), L is L0*D // gcd(L0,D).
 common_divisor(Lcm, V, G0, G) :- N is V*Lcm, G is gcd(G0,N).
 scaled_mode(K, r(L,H,P,F), m(L,H,P1,F1)) :- P1 is P*K, F1 is F*K.
-settle(S, St, S-_, S-St) :- !.
-settle(_, _, X, X).
+common_multiple(D, L0, L) :- L is L0*D // gcd(L0,D).

@@ -28,8 +28,8 @@ PPM = 10_000  # one percent, in parts per million
 class Column(NamedTuple):
     """One column a file may have."""
 
-    scope: str  # pair | part | supplier | region | route | event | period
-    kind: str   # name | names | units | count | days | money | signed_money | pct | flag
+    scope: str  # pair | part | supplier | region | route | group | event | period | offer
+    kind: str   # name | names | units | count | days | money | signed_money | pct | flag | breaks | levels | money_levels
     help: str
     aliases: tuple[str, ...] = ()
 
@@ -82,12 +82,29 @@ COLUMNS: dict[str, Column] = {
                              ("certs",)),
     "rebate_threshold": Column("supplier", "units", "Total units that earn the rebate."),
     "rebate_pct": Column("supplier", "pct", "% off the supplier's whole spend once the threshold is reached."),
+    "volume_rebates": Column("supplier", "levels", "Rebates with several levels, by total units: 10000:2; 50000:5 is 2% "
+                             "off the whole bill from 10,000 units and 5% from 50,000.", ("volume_discounts",)),
+    "spend_rebates": Column("supplier", "money_levels", "The same by total spend before rebates: 100000:2; 250000:4.",
+                            ("spend_discounts",)),
+    "spend_share_cap": Column("supplier", "pct", "Most % of the award's own spend this supplier may win. Spend is landed "
+                              "cost plus one-off charges, before rebates.", ("max_spend_share",)),
+    "spend_cap": Column("supplier", "money", "Most this supplier may be paid in all, before rebates.", ("max_spend",)),
+    "min_total_award": Column("supplier", "money", "The supplier gets nothing or at least this much spend in all.",
+                              ("min_total_spend",)),
+    "group": Column("supplier", "name", "A group the supplier belongs to, such as local, diverse or incumbent.",
+                    ("supplier_group",)),
+    "group_share_min": Column("group", "pct", "Least % of the award's spend that goes to the supplier's group."),
+    "group_share_max": Column("group", "pct", "Most % of the award's spend that goes to the supplier's group."),
     "region": Column("supplier", "name", "Region the supplier ships from."),
     "fx_rate": Column("region", "pct", "Price multiplier for the region, %. 105 adds 5%."),
     "logistics_cost": Column("region", "money", "Freight and duty per unit from the region.", ("freight",)),
     "route": Column("supplier", "name", "Shipping corridor the supplier depends on."),
     "route_capacity": Column("route", "units", "Most units the corridor can carry."),
     "route_share_cap": Column("route", "pct", "Most % of all volume allowed through the corridor."),
+    "bundle": Column("offer", "name", "Names a package. This row's price holds only if the supplier wins every part they "
+                     "quote under this name: all of its demand, or at least the row's moq. Their other rows still stand "
+                     "on their own.", ("package", "bundle_id", "bundle_name")),
+    "max_total_suppliers": Column("event", "count", "Most suppliers in the whole award.", ("max_suppliers_total",)),
     "min_otif": Column("event", "pct", "Suppliers below this on-time record are out, everywhere."),
     "period": Column("period", "count", "Period number. Demand and capacity on the row then apply to that period."),
 }
@@ -98,7 +115,14 @@ _ALIASES = {alias: name for name, col in COLUMNS.items() for alias in col.aliase
 _FACT = {
     "unit_cost": "cost", "global_share_cap": "max_global_share", "route_share_cap": "max_route_share",
     "noncost_adj": "noncost_adjustment", "route": "supplier_route", "min_award_pct": "min_award",
+    "group": "supplier_group",
 }
+
+#: Rebates with levels -> what they count. Stored as one fact per level.
+REBATES = {"volume_rebates": "units", "spend_rebates": "spend"}
+
+#: What a bundle row sets for the bundle alone -> its fact.
+BUNDLED = {"unit_cost": "bundle_cost", "moq": "bundle_moq", "fixed_cost": "bundle_fixed"}
 
 #: Facts whose key starts with the part and then the supplier.
 _PART_FIRST = {"share_min", "share_max"}
@@ -107,14 +131,18 @@ _PART_FIRST = {"share_min", "share_max"}
 _SUPPLIER_AT = {n: 1 for n in (
     "cost", "tier", "capacity", "moq", "fixed_cost", "lead_time", "global_capacity", "max_global_share",
     "noncost_adjustment", "region", "rebate", "supplier_route", "otif", "certification", "period_capacity",
+    "rebate_tier", "spend_cap", "spend_share_cap", "min_total_award", "supplier_group", *BUNDLED.values(),
 )} | {"share_min": 2, "share_max": 2}
 _PART_AT = {n: 2 for n in ("cost", "tier", "capacity", "moq", "fixed_cost", "lead_time", "period_capacity")} | {
     n: 1 for n in ("demand", "share_min", "share_max", "min_suppliers", "max_suppliers", "dual_source",
-                   "min_award", "share_increment", "max_lead_time", "required_cert", "period_demand", "holding_cost")}
+                   "min_award", "share_increment", "max_lead_time", "required_cert", "period_demand", "holding_cost")} | {
+    n: 3 for n in BUNDLED.values()}
 
-_MONEY_FACTS = {"cost", "tier", "fixed_cost", "noncost_adjustment", "logistics_cost", "holding_cost"}
+_MONEY_FACTS = {"cost", "tier", "fixed_cost", "noncost_adjustment", "logistics_cost", "holding_cost",
+                "bundle_cost", "bundle_fixed", "spend_cap", "min_total_award"}
 _PCT_FACTS = {"min_award", "share_min", "share_max", "share_increment", "default_increment", "max_global_share", "fx_rate",
-              "max_route_share", "otif", "min_otif"}
+              "max_route_share", "otif", "min_otif", "rebate_tier", "spend_share_cap", "group_share_min",
+              "group_share_max"}
 
 
 # ── cells ─────────────────────────────────────────────────────────────────
@@ -164,6 +192,8 @@ def parse(column: str, text: str, decimal_comma: bool = False) -> Any:
         raise ValueError("should be yes or no")
     if kind == "breaks":
         return _parse_breaks(text, decimal_comma)
+    if kind in ("levels", "money_levels"):
+        return _parse_levels(text, decimal_comma, whole=kind == "levels")
     if kind == "pct":
         value = number(text.strip().removesuffix("%"), decimal_comma)
         if value < 0:
@@ -198,6 +228,27 @@ def _parse_breaks(text: str, decimal_comma: bool) -> dict[int, Fraction]:
             raise ValueError(f"lists {quantity} twice")
         breaks[int(quantity)] = cost
     return breaks
+
+
+def _parse_levels(text: str, decimal_comma: bool, whole: bool) -> dict[Fraction, Fraction]:
+    """`100000:2; 250000:4%` as {from: percent}. A higher level may not give less."""
+    levels: dict[Fraction, Fraction] = {}
+    for piece in filter(None, (p.strip() for p in text.split(";"))):
+        start, colon, pct = piece.partition(":")
+        if not colon:
+            raise ValueError("should look like 100000:2; 250000:4, each a total and the % off from there")
+        at, off = number(start.strip().rstrip("+"), decimal_comma), number(pct.strip().removesuffix("%"), decimal_comma)
+        if at < 0 or whole and at.denominator != 1:
+            raise ValueError("has a level that does not start at a whole quantity" if whole else "has a negative level")
+        if not 0 <= off <= 100:
+            raise ValueError("has a rebate that is not between 0 and 100%")
+        if at in levels:
+            raise ValueError(f"lists {_show(at)} twice")
+        levels[at] = Fraction(round(off * PPM), PPM)
+    ordered = [levels[at] for at in sorted(levels)]
+    if ordered != sorted(ordered):
+        raise ValueError("gives a smaller rebate at a higher level")
+    return levels
 
 
 def canonical(heading: str) -> Optional[str]:
@@ -248,11 +299,14 @@ class Event:
         return sorted({k[_SUPPLIER_AT[k[0]]] for k in self.facts if k[0] in _SUPPLIER_AT})
 
     def quotes(self, supplier: Optional[str] = None, part: Optional[str] = None) -> list[tuple[str, str]]:
-        """(supplier, part) pairs that carry a price."""
-        return sorted({
-            (k[1], k[2]) for k in self.facts
-            if k[0] in ("cost", "tier") and supplier in (None, k[1]) and part in (None, k[2])
-        })
+        """(supplier, part) pairs that carry a price, alone or in a bundle."""
+        found = {(k[1], k[_PART_AT[k[0]]]) for k in self.facts if k[0] in ("cost", "tier", "bundle_cost")}
+        return sorted((s, p) for s, p in found if supplier in (None, s) and part in (None, p))
+
+    def bundles(self, supplier: Optional[str] = None, part: Optional[str] = None) -> list[tuple[str, str, str]]:
+        """(supplier, bundle, part) of every price that is part of a bundle."""
+        return sorted(k[1:] for k in self.facts
+                      if k[0] == "bundle_cost" and supplier in (None, k[1]) and part in (None, k[3]))
 
     def without_demand(self) -> list[str]:
         """Parts someone quoted on that nobody says how many to buy of."""
@@ -268,10 +322,11 @@ class Event:
     def money_scale(self) -> int:
         """Smallest power of ten that makes every price a whole number."""
         scale = 1
-        for key, value in self.facts.items():
-            if key[0] in _MONEY_FACTS:
-                while scale < 10**9 and (value * scale).denominator != 1:
-                    scale *= 10
+        amounts = [v for k, v in self.facts.items() if k[0] in _MONEY_FACTS]
+        amounts += [k[3] for k in self.facts if k[:1] + k[2:3] == ("rebate_tier", "spend")]
+        for value in amounts:
+            while scale < 10**9 and (value * scale).denominator != 1:
+                scale *= 10
         return scale
 
     def row(self, key: tuple, scale: int) -> list:
@@ -281,6 +336,8 @@ class Event:
             return list(key)
         if name == "rebate":
             return [*key, int(value[0]), int(value[1] * PPM)]
+        if name == "rebate_tier":
+            return [*_engine_key(key, scale), value * PPM]
         if name in _MONEY_FACTS:
             return [*key, value * scale]
         if name in _PCT_FACTS:
@@ -298,13 +355,33 @@ class Event:
         for key in self.facts:
             if key not in other.facts:
                 width = {"rebate": 2, "dual_source": 0, "certification": 0, "required_cert": 0}.get(key[0], 1)
-                edits.append(["del", *key, *["*"] * width])
+                edits.append(["del", *_engine_key(key, scale), *["*"] * width])
         for key, value in other.facts.items():
             if key not in self.facts:
                 edits.append(["add", *other.row(key, scale)])
             elif self.facts[key] != value:
                 edits.append(["set", *other.row(key, scale)])
         return edits
+
+    def check(self) -> None:
+        """
+        What no single cell can get wrong.
+
+        Raises:
+            DataError: a supplier's rebates count both units and spend.
+        """
+        basis: dict[str, str] = {}
+        for key in self.facts:
+            if key[0] in ("rebate", "rebate_tier"):
+                counts = "units" if key[0] == "rebate" else key[2]
+                if basis.setdefault(key[1], counts) != counts:
+                    raise DataError(f"{key[1]} has rebates on units and on spend. Give one kind for a supplier")
+        for supplier in basis:
+            levels = sorted((k[3], v) for k, v in self.facts.items() if k[:2] == ("rebate_tier", supplier))
+            if ("rebate", supplier) in self.facts:
+                levels = sorted([*levels, self.facts[("rebate", supplier)]])
+            if [v for _, v in levels] != sorted(v for _, v in levels):
+                raise DataError(f"{supplier} gives a smaller rebate at a higher level")
 
     # ── writing ──
 
@@ -316,6 +393,14 @@ class Event:
                 del self.facts[key]
             for item in value or ():
                 self.facts[(name, owner, item)] = True
+            return
+        if column in REBATES:
+            basis = REBATES[column]
+            for key in [k for k in self.facts if k[:3] == ("rebate_tier", supplier, basis)]:
+                del self.facts[key]
+            for at, pct in (value or {}).items():
+                if pct > 0:
+                    self.facts[("rebate_tier", supplier, basis, at)] = pct
             return
         if column == "dual_source":
             self.facts.pop(("dual_source", part), None)
@@ -347,10 +432,19 @@ class Event:
             return (name, self.facts[("region", supplier)])
         if scope == "route":
             return (name, self.facts[("supplier_route", supplier)])
+        if scope == "group":
+            return (name, self.facts[("supplier_group", supplier)])
         return (name,)
 
     def drop(self, supplier: Optional[str] = None, part: Optional[str] = None) -> None:
-        """Remove a supplier, a part, or one supplier's quote on one part."""
+        """
+        Remove a supplier, a part, or one supplier's quote on one part.
+
+        A bundle that loses a part goes with it: its prices were for all of it.
+        """
+        broken = {(s, b) for s, b, _ in self.bundles(supplier, part)}
+        for key in [k for k in self.facts if k[0] in BUNDLED.values() and k[1:3] in broken]:
+            del self.facts[key]
         for key in list(self.facts):
             hit_s = key[0] in _SUPPLIER_AT and key[_SUPPLIER_AT[key[0]]] == supplier
             hit_p = key[0] in _PART_AT and key[_PART_AT[key[0]]] == part
@@ -382,6 +476,17 @@ class Event:
 
     def note(self, message: str, severity: str = "warning", kind: str = "input", **detail: Any) -> None:
         self.notes.append({"kind": kind, "severity": severity, "message": message, **detail})
+
+
+def _engine_key(key: tuple, scale: int) -> tuple:
+    """A fact's key as the engine has it: a level of spend is money too."""
+    return (*key[:3], key[3] * scale) if key[:1] + key[2:3] == ("rebate_tier", "spend") else key
+
+
+#: Rules kept under the name of what a supplier belongs to, and how that is given.
+_UNDER = {"route": ("supplier_route", "route"), "group": ("supplier_group", "group")}
+#: Columns to read first, because other columns are stored under them.
+_FIRST = ("region", "route", "group")
 
 
 # ── from a table ──────────────────────────────────────────────────────────
@@ -444,6 +549,16 @@ def event_from_table(table: Table) -> Event:
             row["region"] = supplier  # rates given per supplier rather than per region
 
         period = row.pop("period", None)
+        bundle = row.pop("bundle", None)
+        if bundle is not None:
+            if period is not None or "tier_from" in row or "price_breaks" in row:
+                fail(line, "a bundle row takes one unit_cost, without price breaks or periods.")
+            if "unit_cost" not in row:
+                fail(line, f"the bundle {bundle} has no unit_cost for {part}.")
+            for column in [c for c in row if c in BUNDLED]:
+                key = (BUNDLED[column], supplier, bundle, part)
+                once(seen, key, row[column], line, f"{column} for {supplier}/{part} in bundle {bundle}")
+                event.facts[key] = row.pop(column)
         price, start, breaks = row.pop("unit_cost", None), row.pop("tier_from", None), row.pop("price_breaks", None)
         if breaks and price is not None and price != breaks.get(min(breaks)):
             fail(line, "give either unit_cost or price_breaks for a quote, not both.")
@@ -465,14 +580,15 @@ def event_from_table(table: Table) -> Event:
             once(periods, ("period_capacity", supplier, part, slot), row.pop("capacity", None), line,
                  f"{supplier}'s capacity on {part} in period {slot}")
 
-        # Regions and routes come first: rates and ceilings are stored under them.
-        for column in sorted(row, key=lambda c: COLUMNS[c].scope in ("region", "route")):
+        # Regions, routes and groups come first: other columns are stored under them.
+        for column in sorted(row, key=lambda c: COLUMNS[c].scope in _FIRST):
             value = row[column]
             if column in ("rebate_threshold", "rebate_pct"):
                 once(seen, (column, supplier), value, line, f"{column} for {supplier}")
                 continue
-            if COLUMNS[column].scope == "route" and ("supplier_route", supplier) not in event.facts:
-                fail(line, f"{column} is filled in but route is empty.")
+            fact, given = _UNDER.get(COLUMNS[column].scope, (None, None))
+            if fact and (fact, supplier) not in event.facts:
+                fail(line, f"{column} is filled in but {given} is empty.")
             key = event.key(column, supplier, part)
             once(seen, key, value, line, f"{column} for {'/'.join(map(str, key[1:])) or 'the event'}")
             event.put(column, value, supplier, part)
@@ -490,6 +606,10 @@ def event_from_table(table: Table) -> Event:
     for part in [k[1] for k, v in event.facts.items() if k[0] == "demand" and v == 0]:
         event.drop(part=part)
         event.note(f"{part} has a demand of zero, so it is left out.")
+    try:
+        event.check()
+    except DataError as exc:
+        raise DataError(f"{table.source}: {exc}.") from None
     _look_twice(event)
     return event
 
@@ -506,6 +626,8 @@ def _show(value: Any) -> str:
         return "empty"
     if isinstance(value, tuple):
         return ";".join(value)
+    if isinstance(value, dict):
+        return "; ".join(f"{_show(k)}:{_show(v)}" for k, v in value.items())
     return {True: "yes", False: "no"}.get(value, str(value)) if isinstance(value, bool) else str(value)
 
 
@@ -589,7 +711,8 @@ def _match_headings(table: Table, event: Event) -> dict[str, str]:
             f"column{'s' if len(missing) > 1 else ''} (found: {', '.join(table.headings) or 'nothing'}). "
             f"It needs one row per quote. A sheet with a column per supplier also works, if each heading is the supplier's name"
         )
-    shares = [h for h, c in names.items() if c in ("share_min", "share_max", "min_award_pct", "global_share_cap", "route_share_cap")]
+    shares = [h for h, c in names.items() if c in ("share_min", "share_max", "min_award_pct", "global_share_cap", "route_share_cap",
+                                                "spend_share_cap", "group_share_min", "group_share_max")]
     for heading in shares:
         values = [cells[heading] for _, cells in table.rows if cells.get(heading, "").strip()]
         try:
@@ -698,7 +821,8 @@ def _one_currency(table: Table) -> None:
 
 
 def _check_row(row: dict[str, Any], fail: Any) -> None:
-    for column in ("share_min", "share_max", "min_award_pct", "global_share_cap", "route_share_cap", "rebate_pct", "min_otif"):
+    for column in ("share_min", "share_max", "min_award_pct", "global_share_cap", "route_share_cap", "rebate_pct", "min_otif",
+                   "spend_share_cap", "group_share_min", "group_share_max"):
         if row.get(column, 0) > 100:
             fail(f"{column} is {_show(row[column])}%, which is more than 100%.")
     step = row.get("share_increment")

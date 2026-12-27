@@ -462,8 +462,16 @@ open_state(in(_,_)).
 
 look(Look, DL, quote(Q, St0), quote(Q, St)) :-
     (   open_state(St0)
-    ->  look(St0, l(Q, Look, DL), St)
+    ->  look(St0, l(Q, Look, DL), St1), arg(7, Q, Near), settled(Near, St1, St)
     ;   St = St0 ).
+
+%! settled(+Near, +State0, -State) is det.
+%  Nothing is left between the two, also if time ran out before anyone looked.
+%  At a discount of 0 there never was: at today's price they tie.
+settled(Near, in(Bad, Good-A), won(Good, A)) :-
+    ( Good =< 0 ; one_below(Near, Good, Under), Under =< Bad ), !.
+settled(_, St, St).
+one_below(Near, Good, Under) :- Under is (ceiling(Good / Near) - 1)*Near.
 
 look(St0, L, St) :-
     L = l(_, _, DL), get_time(T),
@@ -508,8 +516,8 @@ move(in(Bad, Good-A), L, St, stop) :-
 
 close_in(Bad, Dim, Good-A, L, St) :-
     L = l(q(_,_,_,_,_,_,Near), _, _),
-    Under is (ceiling(Good / Near) - 1)*Near,
-    (   ( Good =< 0 ; Under =< Bad ) -> St = won(Good, A)
+    one_below(Near, Good, Under),
+    (   settled(Near, in(Bad, Good-A), won(_, _)) -> St = won(Good, A)
     ;   Under =< Dim -> St = in(Bad, Good-A)
     ;   try_at(L, Under, R),
         (   R == loses -> St = won(Good, A)

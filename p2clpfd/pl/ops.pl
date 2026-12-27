@@ -866,7 +866,8 @@ bisect(I, Bad, Good, G, Fact, Opts, DL, X) :-
 %! exceptions(+Req, +DL, -Res) is det.
 %
 %  One exception is one supplier's award on one part that breaks at least one
-%  of the rules in Req.rules. The optimizer counts them like any other limit
+%  of the rules in Req.rules. With Req.per = part, parts with such an award are
+%  counted instead. The optimizer counts them like any other limit
 %  across parts, so the award for a number of exceptions is the cheapest there
 %  is, not the best of some that were tried.
 %
@@ -874,14 +875,16 @@ bisect(I, Bad, Good, G, Fact, Opts, DL, X) :-
 %  could save. If none is no award at all, find the fewest that allow one.
 %  Then allow more: as many as Req.counts lists, or 1, 2, 4, 8 more.
 exceptions(Req, DL, Res) :-
-    findall([add,excepted,R], ( member(R, Req.rules), liftable(R) ), Lift),
+    findall([add,excepted,R], ( member(R, Req.rules), liftable(R) ), Lifted),
+    ( get_dict(per, Req, part) -> Per = part ; Per = award ),
+    Lift = Per-Lifted,
     slice(DL, 4, D1), solve_checked([deadline(D1)], Strict),
     slice(DL, 3, D2), with_exceptions(Lift, any, [deadline(D2)], Free, Most),
     ( Strict = award(_,_,_,_) -> First = [pt(0,Strict,[])] ; First = [] ),
     (   Free \= award(_,_,_,_)
     ->  none_status(Free, St), Points = First, Fewest = null,
         ( St == infeasible -> All = true ; All = false )
-    ;   St = ok, length(Most, N),
+    ;   St = ok, how_many(Per, Most, N),
         fewest(Strict, N, Lift, DL, K, All),
         ( All == true -> Fewest = K ; Fewest = null ),
         ( get_dict(counts, Req, Cs0) -> sort(Cs0, Cs) ; findall(C, ( member(X, [0,1,2,4,8]), C is K + X ), Cs) ),
@@ -889,8 +892,8 @@ exceptions(Req, DL, Res) :-
         next_points(Ks, pt(null,Free,Most), First, Lift, DL, Next),
         append(First, Next, Points)
     ),
-    findall(J, ( member(Pt, Points), point_json(Pt, J) ), Js),
-    findall(P, ( memberchk([add,excepted,min_suppliers], Lift), parts(Ps), member(P, Ps), min_count(P, C), C > 2 ), Left),
+    findall(J, ( member(Pt, Points), point_json(Per, Pt, J) ), Js),
+    findall(P, ( memberchk([add,excepted,min_suppliers], Lifted), parts(Ps), member(P, Ps), min_count(P, C), C > 2 ), Left),
     Res = _{status:St, fewest:Fewest, options:Js, complete:All, not_covered:Left}.
 
 %  The N-th part of the time that is left.
@@ -898,21 +901,26 @@ slice(DL, N, T) :- get_time(Now), T is Now + (DL - Now) / N.
 
 %! with_exceptions(+Lift, +Most, +Options, -Result, -Made) is det.
 %  Made = [at(Supplier,Part,Units)-[Rule-Actual-Limit, ...], ...].
-with_exceptions(Lift, Most, Opts, R, Made) :-
-    ( Most == any -> Es = Lift ; Es = [[add,max_exceptions,Most]|Lift] ),
+with_exceptions(Per-Lift, Most, Opts, R, Made) :-
+    (   Most == any -> Es = Lift
+    ;   Per == part -> Es = [[add,max_exception_parts,Most]|Lift]
+    ;   Es = [[add,max_exceptions,Most]|Lift] ),
     snapshot(( patch_facts(Es), solve_model(Opts, R),
-               ( R = award(_,_,_,Award) -> made(Award, Most, Made) ; Made = [] ) )).
+               ( R = award(_,_,_,Award) -> made(Award, Per, Most, Made) ; Made = [] ) )).
 
 %  Checked against the facts, like every other award.
-made(Award, Most, Made) :-
+made(Award, Per, Most, Made) :-
     findall(At-B, broken_rule(Award, At, B), Bs),
     keysort(Bs, Bs1), group_pairs_by_key(Bs1, Made),
-    length(Made, N),
+    how_many(Per, Made, N),
     (   ( award_violation(Award, V), \+ excused(Award, V)
         ; Most \== any, N > Most, V = exceptions(N) )
     ->  throw(error(system_error(illegal_award(V)), _))
     ;   true
     ).
+
+how_many(award, Made, N) :- length(Made, N).
+how_many(part, Made, N) :- findall(P, member(at(_,P,_)-_, Made), Ps0), sort(Ps0, Ps), length(Ps, N).
 
 %! fewest(+Strict, +Enough, +Lift, +DL, -K, -Sure) is det.
 %  The fewest exceptions that allow an award: 0, or between one for every part
@@ -931,7 +939,7 @@ fewest_between(Low, High, Lift, DL, Sure0, K, Sure) :-
     slice(DL, 6, D),
     with_exceptions(Lift, Mid, [any_award,deadline(D)], R, Made),
     (   R = award(_,_,_,_)
-    ->  length(Made, High1), fewest_between(Low, High1, Lift, DL, Sure0, K, Sure)
+    ->  Lift = Per-_, how_many(Per, Made, High1), fewest_between(Low, High1, Lift, DL, Sure0, K, Sure)
     ;   ( R == infeasible -> Sure1 = Sure0 ; Sure1 = false ),
         Low1 is Mid + 1, fewest_between(Low1, High, Lift, DL, Sure1, K, Sure)
     ).
@@ -954,11 +962,11 @@ next_points(Ks, Free, Before, Lift, DL, Points) :-
     ).
 past(DL) :- get_time(T), T >= DL.
 
-point_json(pt(Allowed,R,Made), J) :-
+point_json(Per, pt(Allowed,R,Made), J) :-
     result_json(R, J0),
     findall(_{supplier:S, part:P, qty:Q, breaks:Bs},
             ( member(at(S,P,Q)-Rs, Made), findall(B, ( member(X, Rs), broken_json(X, B) ), Bs) ), Es),
-    length(Es, N),
+    how_many(Per, Made, N),
     J = J0.put(_{exceptions:N, allowed:Allowed, awards_that_break_a_rule:Es}).
 broken_json(Rule-Actual-Limit, _{constraint:Rule, actual:A, limit:L}) :-
     ( Rule == min_otif -> ( Actual == unknown -> A = null ; pct(Actual, A0), num(A0, A) ), pct(Limit, L0), num(L0, L)

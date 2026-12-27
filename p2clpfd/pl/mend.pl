@@ -168,7 +168,7 @@ flex_entries([E|Es], [X|Xs], May, H, Pr, [f(J,T,X,Lo,Hi,P,V,R)|Fs]) :-
     (   X =:= 0
     ->  Lo = 0, ( May == true, Ms = [m(1,Hi,V,0)|_], \+ exceptional(T, 1) -> true ; Hi = 0, V = 0 )
     ;   entry_mode(Ms, X, m(Lo,Hi,V,_)) ),
-    Pr = p(Fa, ch(Al,Pi,Wait,_), Unit),
+    Pr = p(Fa, ch(Al,Pi,Wait,_,_), Unit),
     ( H =:= 0 -> HT = 0 ; HT is H*T ),
     arg(J, Fa, K), arg(J, Al, A), arg(J, Pi, P0),
     P is V*K - HT*Unit,

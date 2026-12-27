@@ -13,7 +13,7 @@ minimizes the cost of
         sum of Weight * Total =< Bound (le) or >= Bound (ge), over the totals
         in Weights = [Index-Weight, ...]. Total J is the units of class J and
         total NClasses+J its spend. Total 2*NClasses+2 is the number of
-        exceptions, see block.pl. Plain is the list of classes when the row
+        exceptions, see block.pl, and the next one that of blocks with any. Plain is the list of classes when the row
         is a plain count of units, else `none`.
 
     sw(Classes, Lo, Hi, Levels)
@@ -128,7 +128,9 @@ spend_level(Blocks, Level, Size) :-
     length(Ds, N), Size is max(1.0, D / max(1, N)).
 
 class_limits(Blocks, NC, Maxes) :-
-    N is 2*NC + 2, zeros(N, Maxes),
+    N is 2*NC + 2, N1 is N + 1, zeros(N1, Maxes),
+    ( member(block(_,_,_,_,Bes,_,_), Blocks), once(( member(e(_,Tb,_,Msb,_,_,_,_), Bes), member(m(Lb,_,_,_), Msb), exceptional(Tb, Lb) )),
+      add_to(Maxes, N1, 1), fail ; true ),
     ( member(block(_,D,_,_,Es,_,_), Blocks), member(e(J,T,_,Ms,_,Hi,_,_), Es),
       add_to(Maxes, J, min(Hi, D)),
       ( member(m(L,_,_,_), Ms), exceptional(T, L) -> add_to(Maxes, N, 1) ; true ),
@@ -163,14 +165,16 @@ pack_flags(Packs, Blocks, Flags) :-
 %% ------------------------------------------------------------------ %%
 
 %! totals(+Blocks, +Solution, +NC, -Totals)
-%  Units per class, spend per class, what waiting saves on it all, and how
-%  many entries are exceptions.
+%  Units per class, spend per class, what waiting saves on it all, how many
+%  entries are exceptions, and how many blocks have any.
 totals(Blocks, Sol, NC, Tot) :-
-    N is 2*NC + 1, N1 is N + 1, zeros(N1, Tot),
+    N is 2*NC + 1, N2 is N + 2, zeros(N2, Tot),
     add_totals(Blocks, Sol, NC, N, Tot).
 add_totals([], [], _, _, _).
 add_totals([block(_,_,_,_,Es,_,H)|Bs], [_-Xs|Ss], NC, N, Tot) :-
+    M is N + 1, arg(M, Tot, Y0),
     add_block(Es, Xs, NC, H, N, Tot),
+    ( arg(M, Tot, Y0) -> true ; M1 is M + 1, arg(M1, Tot, B0), B1 is B0 + 1, setarg(M1, Tot, B1) ),
     add_totals(Bs, Ss, NC, N, Tot).
 add_block([], [], _, _, _, _).
 add_block([E|Es], [X|Xs], NC, H, N, Tot) :-
@@ -510,41 +514,42 @@ narrow_entries([E|Es], Room, Need, [E1|Out], C0, C) :-
 %% ------------------------------------------------------------------ %%
 
 %! charged(+Rows, +Lam, +Factors, +Ctx, -Charge)
-%  Charge = ch(Alpha, Pi, Wait, Each): what a coin of spend and a unit of each
+%  Charge = ch(Alpha, Pi, Wait, Each, Once): what a coin of spend and a unit of each
 %  class cost once every row charges Lam, what waiting a period is worth, and
-%  what an exception costs.
-charged(Rows, Lam, Fs, G, ch(Al, Pi, Wait, Each)) :-
+%  what an exception costs: each one, and once for a block with any.
+charged(Rows, Lam, Fs, G, ch(Al, Pi, Wait, Each, Once)) :-
     g_nc(G, GNc), g_grain(G, GGrain), g_unit(G, GUnit),
     NC = GNc, Gr = GGrain,
     Fs =.. [_|F0], maplist(times(Gr), F0, F1), Al =.. [al|F1],
     zeros(NC, Pi),
-    Once = each(0),
-    add_charges(Rows, Lam, NC, Al, Pi, Once),
-    Once = each(Each),
+    Ex = ex(0, 0),
+    add_charges(Rows, Lam, NC, Al, Pi, Ex),
+    Ex = ex(Each, Once),
     Wait is Gr * GUnit.
 times(G, F, V) :- V is F*G.
 
 add_charges([], [], _, _, _, _).
-add_charges([row(_,S,_,Ws,_)|Rs], [L|Ls], NC, Al, Pi, Once) :-
+add_charges([row(_,S,_,Ws,_)|Rs], [L|Ls], NC, Al, Pi, Ex) :-
     ( S == le -> D = L ; D is -L ),
-    ( D =:= 0 -> true ; add_charge(Ws, D, NC, Al, Pi, Once) ),
-    add_charges(Rs, Ls, NC, Al, Pi, Once).
+    ( D =:= 0 -> true ; add_charge(Ws, D, NC, Al, Pi, Ex) ),
+    add_charges(Rs, Ls, NC, Al, Pi, Ex).
 add_charge([], _, _, _, _, _).
-add_charge([I-W|Ws], D, NC, Al, Pi, Once) :-
+add_charge([I-W|Ws], D, NC, Al, Pi, Ex) :-
     (   I =< NC
     ->  arg(I, Pi, V), V1 is V + D*W, setarg(I, Pi, V1)
     ;   I =< 2*NC
     ->  J is I - NC, arg(J, Al, V), V1 is V + D*W, setarg(J, Al, V1)
-    ;   arg(1, Once, V), V1 is V + D*W, setarg(1, Once, V1)
+    ;   K is I - 2*NC - 1, arg(K, Ex, V), V1 is V + D*W, setarg(K, Ex, V1)
     ),
-    add_charge(Ws, D, NC, Al, Pi, Once).
+    add_charge(Ws, D, NC, Al, Pi, Ex).
 
-charge_block(Ch, block(I,D,A,Z,Es0,Ne,H), block(I,D,A,Z,Es,Ne,0)) :-
+charge_block(Ch, block(I,D,A,Z,Es0,Ne,H), block(I,D,A,Z,Es,Ne,Once)) :-
+    arg(5, Ch, Once),
     charge_entries(Es0, Ch, H, Es).
 charge_entries([], _, _, []).
 charge_entries([E0|Es0], Ch, H, [E|Es]) :-
     charge_entry(Ch, H, E0, E), charge_entries(Es0, Ch, H, Es).
-charge_entry(ch(Al,Pi,Wait,Each), H, e(J,T,Z,Ms,Lo,Hi,_,_), E) :-
+charge_entry(ch(Al,Pi,Wait,Each,_), H, e(J,T,Z,Ms,Lo,Hi,_,_), E) :-
     arg(J, Al, A), arg(J, Pi, P0),
     ( H =:= 0 -> P1 = P0 ; P1 is P0 - Wait*H*T ),
     (   Each =\= 0, compound(T)
@@ -868,7 +873,8 @@ within(J, T, Zf, Ms, Done, Later, w(D,A,Z,Ne,H,Ch,Max)) :-
     entry(J, T, Zf, Ms, E, true),
     charge_entry(Ch, H, E, CE),
     reverse(Done, [CE|Later], Es),
-    relaxed_min(block(x,D,A,Z,Es,Ne,0), LB), !,
+    arg(5, Ch, Once),
+    relaxed_min(block(x,D,A,Z,Es,Ne,Once), LB), !,
     LB =< Max.
 reverse([], L, L).
 reverse([X|Xs], L0, L) :- reverse(Xs, [X|L0], L).

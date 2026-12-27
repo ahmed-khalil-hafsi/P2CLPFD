@@ -90,7 +90,7 @@ with Solver("quotes.csv", time_limit=60) as s:   # or Solver(rows), or s.load_te
 | `sensitivity(step=None)` | `negotiation_levers`: what each rule costs, largest first. |
 | `compare_scenarios(list, keep_award=True)` | `results` and `deltas` against the first scenario, and what its award would cost in each. |
 | `diagnose()` | When nothing is possible: each single change that would be `enough`, and the total it leads to. |
-| `exceptions(rules=None, counts=None)` | When a rule can't hold everywhere: the cheapest award for each number of exceptions to it. |
+| `exceptions(rules=None, counts=None, per="award")` | When a rule can't hold everywhere: the cheapest award for each number of exceptions to it. An exception is one supplier on one part, or with `per="part"` a part with any. |
 | `correct(changes)` | Fixes the data or adds rules, in the form below, before anything is asked. |
 | `validate()`, `rules()` | Problems in the data, and the rules as they were read. |
 | `advise()`, `assess()` | The verdict and findings, and everything they are based on. |

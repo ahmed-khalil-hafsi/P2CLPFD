@@ -121,10 +121,11 @@ def with_lead_times(rows: list[dict], seed: int, most: int) -> list[dict]:
     return [{**r, "lead_time": days[r["supplier"], r["part"]], "max_lead_time": most} for r in rows]
 
 
-def highs(rows: list[dict], limit: float, exceptions: int = 0) -> tuple[str, float, float]:
+def highs(rows: list[dict], limit: float, exceptions: int = 0, per: str = "award") -> tuple[str, float, float]:
     """(status, cost, seconds) from HiGHS, on a model written independently of the engine.
 
-    Up to `exceptions` awards may be too slow, or the only one on a part that asks for two."""
+    Up to `exceptions` awards may be too slow, or the only one on a part that asks for two.
+    With per="part", up to so many parts may have such awards."""
     import numpy as np
     from scipy.optimize import Bounds, LinearConstraint, milp
     from scipy.sparse import coo_matrix
@@ -183,7 +184,12 @@ def highs(rows: list[dict], limit: float, exceptions: int = 0) -> tuple[str, flo
             for i in members:
                 if rows[i].get("lead_time", 0) > first.get("max_lead_time", 999):
                     upper[n + i] = 0
-        exceptional.extend(made)
+        if made and per == "part":
+            exceptional.append(variable())
+            for e in made:
+                constrain([(e, 1), (exceptional[-1], -1)], -np.inf, 0)
+        else:
+            exceptional.extend(made)
         constrain([(n + i, 1) for i in members] + [(e, 1) for e in made if need == 2], need, 2 * len(members))
     if exceptional:
         constrain([(e, 1) for e in exceptional], 0, exceptions)
@@ -278,7 +284,8 @@ def compare_exceptions(solver: Solver, count: int) -> int:
         rules = {**random_rules(rng), "share_min": 0}
         rows = with_lead_times(event(seed, rng.randint(2, 8), rng.randint(2, 6), rules), seed, rng.choice([30, 45, 60]))
         solver.load_rows(rows)
-        answer = solver.exceptions(["max_lead_time", "min_suppliers"], time_limit=20)
+        per = rng.choice(["award", "part"])
+        answer = solver.exceptions(["max_lead_time", "min_suppliers"], per=per, time_limit=20)
         if not answer["complete"]:
             unproven += 1
             continue
@@ -289,13 +296,13 @@ def compare_exceptions(solver: Solver, count: int) -> int:
         elif answer["fewest"]:
             claims.append((answer["fewest"] - 1, None, True))
         for allowed, cost, proven in claims:
-            status, best, _ = highs(rows, 15, allowed)
+            status, best, _ = highs(rows, 15, allowed, per)
             checked += 1
             if status not in ("optimal", "infeasible") or not proven:
                 unproven += 1
             elif (status == "optimal") != (cost is not None) or (cost and abs(best - cost) > max(0.01, 1e-7 * cost)):
                 wrong += 1
-                print("DISAGREE", seed, allowed, cost, status, best)
+                print("DISAGREE", seed, per, allowed, cost, status, best)
     print(f"{count} random events, {checked} claims about exceptions: {wrong} disagreements, {unproven} not proven by both")
     return wrong
 

@@ -84,6 +84,7 @@ million of the whole (5% = 50000), so 33.3% is exact too.
     ignore_portfolio/0,   % present: leave out rules that span parts
     excepted/1,           % Rule that an award may break, see broken_rule/3
     max_exceptions/1,     % N awards may break those rules
+    max_exception_parts/1, % N parts may have such awards
     money_scale/1.        % Integer
 
 fact(F) :-
@@ -95,7 +96,7 @@ fact(F) :-
         route_capacity/2, max_route_share/2, otif/2, min_otif/1, lead_time/3,
         max_lead_time/2, certification/2, required_cert/2, period_demand/3,
         period_capacity/4, holding_cost/2, price_shift/3, model_gap/1, ignore_portfolio/0,
-        excepted/1, max_exceptions/1,
+        excepted/1, max_exceptions/1, max_exception_parts/1,
         rebate_tier/4, spend_cap/2, spend_share_cap/2, min_total_award/2,
         max_total_suppliers/1, supplier_group/2, group_share_min/2, group_share_max/2,
         bundle_cost/4, bundle_moq/4, bundle_fixed/4,
@@ -571,6 +572,8 @@ spread_cost([at(I,E,_)|Ats], [R|Rs], Ref, Total, Left, Bs0, Bs) :-
 
 rule_row(j(_,_,_,NC), _, row(exceptions, le, Most, [I-1], none)) :-
     max_exceptions(Most), I is 2*NC + 2.
+rule_row(j(_,_,_,NC), _, row(exceptions, le, Most, [I-1], none)) :-
+    max_exception_parts(Most), I is 2*NC + 3.
 %  Row bounds are whole numbers: what a rule allows is rounded inward.
 rule_row(J, _, row(capacity(S,U), le, Cap, Ws, Cs)) :-
     global_capacity(S, Cap), supplier_at(J, S, I), in_period(J, U, [I], Cs), ones(Cs, Ws).

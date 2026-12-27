@@ -106,6 +106,15 @@ class TestExceptions(unittest.TestCase):
         self.assertIn("The fewest exceptions that allow one: 1.", out)
         self.assertIn("valve from acme, 100 units: lead time 60 days, limit 30 days", out)
 
+    def test_two_slow_suppliers_on_one_part_are_one_part(self):
+        path = write(self, self.SLOW.replace("60,\nvalve", "60,60\nvalve"))  # neither can deliver all valves in time
+        fix = ("--fix", "max_lead_time=30", "--count", 1, "--count", 2)
+        self.assertEqual(cli_json("exceptions", path, *fix)["fewest"], 1)  # borex alone, at a higher price
+        report = cli_json("exceptions", path, *fix, "--per", "part")
+        self.assertEqual([(o["exceptions"], o["tco"], len(o["awards_that_break_a_rule"])) for o in report["options"]],
+                         [(1, 2660, 2), (2, 2160, 3)])
+        self.assertIn("With 1 part:", cli("exceptions", path, *fix, "--per", "part").stdout)
+
     def test_where_a_rule_that_can_hold_costs_most(self):
         report = cli_json("exceptions", write(self, self.SLOW), "--fix", "min_suppliers=2", "--count", 1)
         self.assertEqual(report["fewest"], 0)

@@ -479,7 +479,7 @@ class Solver:
             ]
         return answer
 
-    def exceptions(self, rules: Optional[list] = None, *, counts: Optional[list] = None,
+    def exceptions(self, rules: Optional[list] = None, *, counts: Optional[list] = None, per: str = "award",
                    changes: Changes = None, time_limit: Optional[float] = None) -> dict:
         """
         The cheapest places to break a rule that cannot or should not hold everywhere.
@@ -494,6 +494,9 @@ class Solver:
                 minimum order, which are not the buyer's to waive.
             counts: which numbers of exceptions to price. Left out, the fewest
                 that allow an award, and 1, 2, 4 and 8 more.
+            per: ``award`` counts every supplier on every part, so a part with
+                two late suppliers makes two exceptions. ``part`` counts parts
+                with at least one, however many suppliers it takes.
             changes: a what-if to apply first, such as the rule to test.
 
         Returns:
@@ -515,10 +518,13 @@ class Solver:
             raise DataError(f"exceptions can be made to {', '.join(LIFTABLE)}, not to {', '.join(map(str, unknown)) or 'nothing'}")
         if counts is not None and not (counts and all(type(c) is int and c >= 0 for c in counts)):
             raise DataError(f"counts must be a list of whole numbers such as [1, 5, 10], not {counts!r}")
+        if per not in ("award", "part"):
+            raise DataError(f"exceptions are counted per award or per part, not per {per!r}")
         columns = [LIFTABLE[r] for r in dict.fromkeys(rules)]
-        answer = self._ask("exceptions", changes, time_limit, rules=columns, counts=counts)
+        answer = self._ask("exceptions", changes, time_limit, rules=columns, counts=counts, per=per)
         names = {fact: column for column, fact in LIFTABLE.items()}
         answer["rules"] = [names[c] for c in columns]
+        answer["per"] = per
         answer["options"] = [_award(o) for o in answer["options"]]
         for option in answer["options"]:
             option["awards_that_break_a_rule"].sort(key=lambda a: (a["part"], a["supplier"]))

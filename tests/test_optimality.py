@@ -235,7 +235,7 @@ def broken_rules(rows: list[dict], split: tuple[int, ...], row: dict, qty: int) 
     return {rule for rule, broken in checks.items() if broken}
 
 
-def cheapest_by_exceptions(rows: list[dict], rules: list[str]) -> dict[int, Fraction]:
+def cheapest_by_exceptions(rows: list[dict], rules: list[str], per: str = "award") -> dict[int, Fraction]:
     """For every number of exceptions, the cheapest award that makes exactly that many."""
     options = []
     for part in dict.fromkeys(r["part"] for r in rows):
@@ -249,7 +249,8 @@ def cheapest_by_exceptions(rows: list[dict], rules: list[str]) -> dict[int, Frac
             if any(q and "bundle" in r and q < r.get("moq", demand) for r, q in zip(mine, split)):
                 continue
             if all(b <= set(rules) for b in broken):
-                splits.append((split, sum(1 for b in broken if b)))
+                made = sum(1 for b in broken if b)
+                splits.append((split, min(made, 1) if per == "part" else made))
         options.append(splits)
     best: dict[int, Fraction] = {}
     for combo in itertools.product(*options):
@@ -412,9 +413,11 @@ class TestAgainstBruteForce(unittest.TestCase):
                     r["lead_time"] = same[0]["lead_time"]
             rules = rng.sample(["max_lead_time", "min_suppliers", "share_max", "min_award_pct", "capacity", "moq"],
                                rng.randint(1, 4))
-            with self.subTest(seed=seed, rules=rules, rows=rows):
+            per = rng.choice(["award", "part"])
+            with self.subTest(seed=seed, rules=rules, per=per, rows=rows):
                 self.solver.load_rows(rows)
-                best, answer = cheapest_by_exceptions(rows, rules), self.solver.exceptions(rules, counts=list(range(20)))
+                best = cheapest_by_exceptions(rows, rules, per)
+                answer = self.solver.exceptions(rules, counts=list(range(20)), per=per)
                 self.assertTrue(answer["complete"])
                 if not best:
                     self.assertEqual((answer["status"], answer["options"]), ("infeasible", []))
@@ -430,7 +433,8 @@ class TestAgainstBruteForce(unittest.TestCase):
                 for option, (made, cost) in zip(answer["options"], expected):
                     self.assertTrue(option["optimal"])
                     self.assertAlmostEqual(option["tco"], cost, places=6)
-                    self.assertEqual(option["exceptions"], len(option["awards_that_break_a_rule"]))
+                    broken = option["awards_that_break_a_rule"]
+                    self.assertEqual(option["exceptions"], len({a["part"] for a in broken} if per == "part" else broken))
                     if option is not answer["options"][-1]:
                         self.assertEqual(option["exceptions"], made)
                 needed += answer["fewest"] > 0

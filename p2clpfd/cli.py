@@ -282,7 +282,8 @@ _MOST_EXCEPTIONS = 12
 
 def _render_exceptions(report: dict) -> str:
     options, rules = report["options"], listed(report["rules"], 10)
-    out = [_heading(f"Exceptions to {rules}")]
+    of_parts = report["per"] == "part"
+    out = [_heading(f"Exceptions to {rules}" + (", counted by part" if of_parts else ""))]
     if report["status"] == "infeasible":
         out.append("\nNo award is possible, however many exceptions are made. Other rules conflict too: run p2clpfd diagnose.")
         return "\n".join(out)
@@ -290,7 +291,7 @@ def _render_exceptions(report: dict) -> str:
         out.append(f"\nNo exception is needed, and none would save anything. Total: {money(options[-1]['tco'])}.")
     else:
         if report["fewest"]:
-            out.append(f"\nNo award keeps every rule. The fewest exceptions that allow one: {report['fewest']}.")
+            out.append(f"\nNo award keeps every rule. The fewest exceptions that allow one: {report['fewest']}{' (parts)' * of_parts}.")
         elif report["fewest"] is None:
             out.append("\nTime ran out before the fewest exceptions were proven. More time may find an award with fewer.")
         rows, before = [], None
@@ -300,13 +301,13 @@ def _render_exceptions(report: dict) -> str:
             before = o["tco"]
         unproven = any(r[3] for r in rows)
         out += ["", _table(rows if unproven else [r[:3] for r in rows],
-                          ["exceptions", "cheapest total", "saves", *(["proof"] if unproven else [])])]
+                          ["parts" if of_parts else "exceptions", "cheapest total", "saves", *(["proof"] if unproven else [])])]
         if options and options[-1]["allowed"] is None:
             out.append("\nThe last line has no limit on exceptions: more would save nothing.")
         for o in options:
             made = o["awards_that_break_a_rule"]
             if made and (len(made) <= _MOST_EXCEPTIONS or o is options[0]):
-                out.append(f"\nWith {len(made)}:")
+                out.append(f"\nWith {o['exceptions']}{' part' * of_parts}{'s' * (of_parts and o['exceptions'] != 1)}:")
                 out += [f"  - {a['part']} from {a['supplier']}, {units(a['qty'])} units: "
                         f"{'; '.join(broken(b) for b in a['breaks'])}" for a in made[:_MOST_EXCEPTIONS]]
                 if len(made) > _MOST_EXCEPTIONS:
@@ -584,7 +585,7 @@ def cmd_diagnose(args: argparse.Namespace) -> int:
 
 
 def cmd_exceptions(args: argparse.Namespace) -> int:
-    report = _load(args).exceptions(args.rule, counts=args.count)
+    report = _load(args).exceptions(args.rule, counts=args.count, per=args.per)
     if report["status"] == "unknown" and not report["options"]:
         raise SolveTimeout("no award was found in the time allowed")
     _show(args, report, _render_exceptions(report))
@@ -788,6 +789,8 @@ def build_parser() -> argparse.ArgumentParser:
                         f"all but {' and '.join(r for r in LIFTABLE if r not in BUYERS_RULES)})")
     p.add_argument("--count", action="append", type=int, metavar="N",
                    help="price this many exceptions (repeatable; default: the fewest possible, and up to 8 more)")
+    p.add_argument("--per", choices=["award", "part"], default="award",
+                   help="count each supplier on each part (award, the default), or parts with at least one exception")
     command("validate", cmd_validate, "check the data before deciding on it", solves=False)
     command("rules", cmd_rules, "read the rules back as the solver understands them")
     command("plan", cmd_plan, "buy across periods, carrying stock where it pays", "multiperiod")

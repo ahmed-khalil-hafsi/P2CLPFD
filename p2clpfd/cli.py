@@ -237,6 +237,11 @@ def _render_diagnosis(report: dict) -> str:
     if report.get("fixes_for_all"):
         out.append("\nFor the whole event, any one of these is enough:")
         out += [f"  - {fix(f)}, for a total of {money(f['tco'])}" for f in report["fixes_for_all"]]
+    if "across_parts_too" in report:
+        out.append("\nExceptions for the blocked parts are not enough: the limits across parts cannot hold either.")
+        if report["across_parts_too"]:
+            out.append("With those exceptions, one of these is needed as well, or more of it:")
+            out += [f"  - {fix(f)}" for f in report["across_parts_too"]]
     hidden = report.get("blocked_parts", 0) - len(report.get("parts", []))
     if hidden > 0:
         out.append(f"\n{hidden} more parts are blocked too.")

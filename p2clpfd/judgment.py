@@ -108,6 +108,10 @@ def assess_infeasibility(validation: dict, diagnosis: Optional[dict] = None) -> 
             ways = [fix(f) for f in diagnosis["fixes_for_all"]]
         elif diagnosis["blocked_parts"] > 1 and ways:
             reason += f" Taking {names[0]} first."
+        if "across_parts_too" in diagnosis:
+            reason += " The limits across parts cannot all hold either."
+            if not diagnosis.get("fixes_for_all"):
+                ways = []  # no exception for a part is enough here
     elif diagnosis.get("status") == "portfolio_blocked":
         reason = reason or "Every part can be sourced alone, but the limits across parts cannot all hold."
         ways = [fix(f) for f in diagnosis["fixes"]]

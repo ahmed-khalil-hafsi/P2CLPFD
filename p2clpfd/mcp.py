@@ -22,7 +22,7 @@ from .errors import P2CLPFDError
 from .model import COLUMNS
 from .safety import allowed_path, clean_name, write_whole
 from .solver import DEFAULT_TIME_LIMIT, Solver
-from .text import fix, money, proof, share
+from .text import fix, money, no_award_because, proof, share
 
 MODERN = "2026-07-28"
 LEGACY = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -44,6 +44,7 @@ a cost, saving or winning price: ask a tool for it."""
 #: Parts listed in one reply before the rest are summarised.
 MOST_PARTS = 40
 MOST_FIXES = 12
+MOST_MOVES = 6
 
 # ── tools ─────────────────────────────────────────────────────────────────
 
@@ -192,7 +193,7 @@ TOOLS = [
     _tool(
         "compare_scenarios", "What if",
         "Answers 'what if?'. Solves each scenario in full and reports its cost against the event as it is, each "
-        "supplier's share of units and of spend, and kept_award_tco: what today's award would cost if you did not "
+        "supplier's share of units and of spend, which parts change hands, and kept_award_tco: what today's award would cost if you did not "
         "react. Use it for price changes, dropping a supplier, a new rule, or a rule set to null to see what it costs. "
         "The data itself is never changed. Set include_awards to see the quantities too.",
         _schema({"scenarios": _SCENARIOS,
@@ -407,11 +408,16 @@ def _analyze_sensitivity(args: dict) -> dict:
 def _compare_scenarios(args: dict) -> dict:
     base = [{"name": "as it is", "changes": []}]
     report = _load(args).compare_scenarios([*base, *args["scenarios"]], keep_award=True)
-    for row in report["results"]:
+    asked = [None, *(s.get("changes") for s in args["scenarios"])]
+    first = report["results"][0]
+    for row, changes in zip(report["results"], asked):
         if row["status"] == "infeasible":
-            row["next"] = "Call diagnose with this scenario's changes added to corrections."
+            row["say_to_user"] = no_award_because(_solver.why_not(changes))
+            row["next"] = "For the ways out, call diagnose with this scenario's changes added to corrections."
         elif "allocations" in row:
             row["suppliers"] = _shares(row)
+            if row is not first and "allocations" in first:
+                row["moved"] = _moved(first, row)
     if args.get("include_awards"):
         report["results"] = [_brief(r) if "allocations" in r else r for r in report["results"]]
     else:
@@ -419,6 +425,19 @@ def _compare_scenarios(args: dict) -> dict:
             {k: v for k, v in r.items() if k not in ("allocations", "rebates", "seconds")} for r in report["results"]
         ]
     return report
+
+
+def _moved(before: dict, after: dict) -> dict:
+    """Which parts change hands, the largest first."""
+    was, now = ({(a["part"], s["supplier"]): s["qty"] for a in award["allocations"] for s in a["suppliers"]}
+                for award in (before, after))
+    parts: dict[str, dict] = {}
+    for part, supplier in sorted({*was, *now}):
+        units = now.get((part, supplier), 0) - was.get((part, supplier), 0)
+        if units:
+            parts.setdefault(part, {})[supplier] = units
+    largest = sorted(parts.items(), key=lambda p: -max(p[1].values(), default=0))
+    return {"parts": len(parts), "largest": [{"part": p, "units": u} for p, u in largest[:MOST_MOVES]]}
 
 
 def _shares(award: dict) -> list[dict]:
@@ -437,7 +456,14 @@ def _diagnose(args: dict) -> dict:
     if "fixes_for_all" in report:
         groups.append({"fixes": report["fixes_for_all"]})
         report["next"] = ("Every blocked part needs a fix, unless fixes_for_all has one that covers them. Add the ones the "
-                          "user prefers to corrections and call diagnose again: other limits may still stand in the way.")
+                          "user prefers to corrections and call diagnose again.")
+    if "across_parts_too" in report:
+        groups.append({"fixes": report["across_parts_too"]})
+        report["say_to_user"] = ("Exceptions for the blocked parts are not enough: the limits across parts cannot hold "
+                                 "either.")
+        report["next"] = ("Offer fixes_for_all first, because each of those is enough alone. Otherwise the user needs a fix "
+                          "for every blocked part and also one from across_parts_too, which may have to go further once "
+                          "the exceptions are narrower. Add them to corrections and call diagnose again.")
     for group in groups:
         for row in group["fixes"]:
             row["say_to_user"] = fix(row) + (f", for a total of {money(row['tco'])}" if "tco" in row else "")

@@ -142,6 +142,23 @@ class TestTools(unittest.TestCase):
         self.assertEqual(fixes[0]["say_to_user"], "raise a's capacity on p to 7 (now 4)")
         self.assertEqual(answer("diagnose", file=TINY)["status"], "feasible")
 
+    def test_diagnose_says_when_exceptions_for_parts_are_not_enough(self):
+        # Slow is out, so q has nobody, and a alone cannot carry p, r and s at 50%.
+        rows = [{"part": p, "supplier": s, "demand": 10, "unit_cost": 5, "lead_time": 60 if s == "slow" else 10}
+                for p in "pqrs" for s in ("fast", "slow") if (p, s) != ("q", "fast")]
+        rules = [{"global_share_cap": 50}, {"max_lead_time": 30}]
+        report = answer("diagnose", rows=rows, corrections=rules)
+        self.assertEqual([p["part"] for p in report["parts"]], ["q"])
+        self.assertIn("raise the share cap on fast to 75% (now 50%)",
+                      [f["say_to_user"] for f in report["across_parts_too"]])
+        self.assertIn("not enough", report["say_to_user"])
+        partly = [*rules, {"part": "q", "max_lead_time": None}]
+        self.assertEqual(answer("diagnose", rows=rows, corrections=partly)["status"], "portfolio_blocked")
+        done = [{"global_share_cap": 75}, *partly[1:]]
+        self.assertEqual(answer("diagnose", rows=rows, corrections=done)["status"], "feasible")
+        # With a looser cap from the start, an exception for q is all it takes.
+        self.assertNotIn("across_parts_too", answer("diagnose", rows=rows, corrections=done[:2]))
+
     def test_the_rest_answer(self):
         self.assertEqual(answer("validate_data", file=TINY)["status"], "ok")
         self.assertEqual(len(answer("read_rules", file=SAMPLE)["parts"]), 2)
@@ -173,6 +190,9 @@ class TestTools(unittest.TestCase):
         self.assertEqual((dearer["tco"], dearer["kept_award_tco"]), (50, 60))
         self.assertEqual((without["tco"], without["kept_award_tco"]), (50, None))
         self.assertIn("diagnose", nobody["next"])
+        self.assertIn("p cannot be sourced under its own rules", nobody["say_to_user"])
+        self.assertNotIn("across parts", nobody["say_to_user"])
+        self.assertEqual(dearer["moved"], {"parts": 1, "largest": [{"part": "p", "units": {"a": -10, "b": 10}}]})
         self.assertEqual(dearer["suppliers"][0], {"supplier": "b", "units": 10, "units_pct": 100, "spend": 50,
                                                   "spend_pct": 100})
 

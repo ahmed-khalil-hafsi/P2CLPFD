@@ -54,6 +54,7 @@ op(levers, Req, DL, Res) :- levers(Req, DL, Res).
 op(why, Req, DL, Res) :- why(Req, DL, Res).
 op(targets, Req, DL, Res) :- targets(Req, DL, Res).
 op(diagnose, _, DL, Res) :- diagnose(DL, Res).
+op(why_not, _, DL, Res) :- why_not(DL, Res).
 op(validate, _, _, Res) :- validate(Res).
 op(rules, _, _, Res) :- rules(Res).
 op(trace, Req, DL, Res) :- trace(Req, DL, Res).
@@ -417,9 +418,8 @@ unq(J, V) :- ( is_dict(J) -> get_dict('$q', J, [N,D]), V is N rdiv D ; V = J ).
 %  costs. Loosening a rule on one part can free the volume a rule across
 %  parts is short of, so those are tried as well.
 diagnose(DL, Res) :-
-    parts(Ps),
     snapshot(( patch_facts([[add,ignore_portfolio]]),
-        findall(P, ( member(P, Ps), \+ solvable([parts([P]),deadline(DL)]) ), Bad),
+        blocked(DL, Bad),
         length(Bad, NB),
         ( NB > 5 -> length(Show, 5), append(Show, _, Bad) ; Show = Bad ),
         findall(_{part:P, demand:D, max_supply:Sup, max_share_pct:ShJ, fixes:Fs},
@@ -429,7 +429,12 @@ diagnose(DL, Res) :-
                 Blocked) )),
     (   Bad \== []
     ->  fixes(null, [deadline(DL)], DL, Whole),
-        Res = _{status:parts_blocked, blocked_parts:NB, parts:Blocked, fixes_for_all:Whole}
+        Res0 = _{status:parts_blocked, blocked_parts:NB, parts:Blocked, fixes_for_all:Whole},
+        (   across_too(Bad, DL)
+        ->  snapshot(( freed(Bad, Es), patch_facts(Es), fixes(null, [deadline(DL)], DL, Ks) )),
+            findall(K, ( member(K0, Ks), without_cost(K0, K) ), Then),
+            Res = Res0.put(across_parts_too, Then)
+        ;   Res = Res0 )
     ;   solvable([deadline(DL)])
     ->  Res = _{status:feasible}
     ;   fixes(null, [deadline(DL)], DL, Fs0),
@@ -440,6 +445,43 @@ diagnose(DL, Res) :-
     ).
 
 solvable(Opts) :- solve_model(Opts, award(_,_,_,_)).
+
+%  The parts that their own rules make impossible.
+blocked(DL, Bad) :-
+    parts(Ps),
+    findall(P, ( member(P, Ps), \+ solvable([parts([P]),deadline(DL)]) ), Bad).
+
+%  The limits across parts fail as well, even if the blocked parts were
+%  excused from every rule of their own. Without this, someone could make
+%  every exception those parts need and still have no award.
+across_too(Bad, DL) :-
+    freed(Bad, Es),
+    snapshot(( patch_facts([[add,ignore_portfolio]|Es]), solvable([deadline(DL)]) )),
+    snapshot(( patch_facts(Es), solve_model([deadline(DL)], infeasible) )).
+
+freed(Bad, Es) :-
+    findall(E, ( member(P, Bad), own_rule(P, E) ), Es).
+
+own_rule(P, [del,capacity,'*',P,'*']).
+own_rule(P, [del,moq,'*',P,'*']).
+own_rule(P, [del,share_max,P,'*','*']).
+own_rule(P, [del,share_min,P,'*','*']).
+own_rule(P, [del,min_suppliers,P,'*']).
+own_rule(P, [del,dual_source,P]).
+own_rule(P, [del,max_suppliers,P,'*']).
+own_rule(P, [del,share_increment,P,'*']).
+own_rule(P, [del,max_lead_time,P,'*']).
+own_rule(P, [del,min_award,P,'*']).
+own_rule(P, [del,required_cert,P,'*']).
+
+%  With those parts excused the total is too low to quote.
+without_cost(J0, J) :- ( del_dict(tco, J0, _, J) -> true ; J = J0 ).
+
+%  Only the reason, for a what-if that has no award.
+why_not(DL, Res) :-
+    snapshot(( patch_facts([[add,ignore_portfolio]]), blocked(DL, Bad) )),
+    ( Bad \== [], \+ across_too(Bad, DL) -> Across = false ; Across = true ),
+    Res = _{parts:Bad, across_parts:Across}.
 
 max_supply(P, Sup) :-
     model:demand(P,D),

@@ -22,7 +22,7 @@ from typing import Any, Optional, Union
 from . import changes as _changes
 from .engine import Engine
 from .errors import DataError, SolveTimeout
-from .model import Event, doubts, event_from_table
+from .model import SETTLED, UNSETTLED, Event, doubts, event_from_table
 from .sheet import from_rows, from_text, read
 
 #: Seconds one question may take before it answers with its best so far.
@@ -145,7 +145,8 @@ class Solver:
             if note["kind"] in ("unread_sheet", "price_basis", "supplier_columns"):
                 # Someone has acted on the file since. What it says still
                 # matters, but it is a thing to check and no longer an alarm.
-                event.notes[i] = {**note, "severity": "info"}
+                message = note["message"].replace(UNSETTLED, SETTLED)
+                event.notes[i] = {**note, "severity": "info", "message": message}
         # A copy, in the form a report can hold: the caller may reuse theirs.
         self.corrections += json.loads(json.dumps(changes if isinstance(changes, list) else [changes], default=str))
         self._event = event
@@ -425,13 +426,27 @@ class Solver:
                                    f"the figure gives a competitor's price away.")
         return out
 
+    def why_not(self, changes: Changes = None, *, time_limit: Optional[float] = None) -> dict:
+        """
+        The reason an event has no award, without looking for a way out.
+
+        Returns:
+            ``parts`` that cannot be sourced under their own rules, and
+            ``across_parts``: whether the limits across parts conflict too.
+        """
+        return self._ask("why_not", changes, time_limit)
+
     def diagnose(self, *, time_limit: Optional[float] = None) -> dict:
         """
         Why no award is possible, and the smallest changes that make one.
 
         Returns:
             ``status``: feasible, parts_blocked (with ``parts``, each with its
-            own ``fixes``, and ``fixes_for_all``, which free all of them) or portfolio_blocked (with ``fixes``). Each fix is
+            own ``fixes``, and ``fixes_for_all``, which free all of them) or
+            portfolio_blocked (with ``fixes``). ``across_parts_too`` is there
+            when the limits across parts would still allow no award after
+            every exception for the blocked parts, and lists the
+            changes to those limits that would do. Each fix is
             enough on its own: ``enough`` is the nearest limit that works, or
             None when the rule has to go. Fixes to a conflict across parts
             also have ``tco``, the cost of the award each one allows, and come
@@ -442,6 +457,12 @@ class Solver:
         for fixes in (answer.get("fixes"), answer.get("fixes_for_all")):
             if fixes:
                 fixes.sort(key=lambda f: f.get("tco", float("inf")))
+        if "across_parts_too" in answer:
+            enough_alone = [(f["constraint"], f["supplier"], f["part"]) for f in answer["fixes_for_all"]]
+            answer["across_parts_too"] = [
+                f for f in answer["across_parts_too"]
+                if (f["constraint"], f["supplier"], f["part"]) not in enough_alone
+            ]
         return answer
 
     # ── the data ──

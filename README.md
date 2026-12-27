@@ -163,7 +163,8 @@ saved, and it is never called optimal. Capping a supplier's share of spend, rath
 - **Quote files are not trusted.** Oversized, malformed and disguised input is refused with a reason.
 - **An award can be checked later.** A report carries the checksum of its quote file, and `p2clpfd verify` applies every
   rule again in separate code, adds the total up and solves once more.
-- **An agent can be fenced in.** The MCP server reads quote files, writes reports and does nothing else.
+- **An agent can be fenced in.** The MCP server reads quote files, writes reports and award lists, and does nothing
+  else.
 - **The license is GPL v3.** Using and changing it inside your company carries no duty to publish. Distributing it does.
 
 Prices given to an agent do reach that agent's model provider. [SECURITY.md](https://github.com/ahmed-khalil-hafsi/P2CLPFD/blob/main/SECURITY.md) has the details,

@@ -68,7 +68,7 @@ false, say how far from proven it is. Then follow the question:
 | Can I send this to someone? | `write_report` |
 
 For a price increase, give both numbers: `kept_award_tco` is the cost of doing nothing and `tco` the cost of
-re-awarding. Say first if the file shows the old price is still valid.
+re-awarding. `moved` shows which parts change hands. Say first if the file shows the old price is still valid.
 
 ## 4. Watch for
 
@@ -79,6 +79,7 @@ re-awarding. Say first if the file shows the old price is still valid.
 - A token second source. "At least two suppliers" is met by one unit to the second. If advice flags it, suggest
   `min_award_pct` and price it with `compare_scenarios`.
 - A winning price is where a supplier starts to win with everything else unchanged. `would_win_qty` says how much.
-- When `diagnose` says parts are blocked, each one needs a fix. Try `fixes_for_all` first, then exceptions for only the
-  blocked parts: add them to `corrections` and call it again. The exceptions are often cheaper for the user to accept.
+- When `diagnose` says parts are blocked, each one needs a fix. Price two routes: one of `fixes_for_all`, and exceptions
+  for only the blocked parts. Either can be cheaper. If the reply has `across_parts_too`, the exceptions also need one of
+  the changes listed there. Add a route to `corrections` and call `get_advice` for its total.
 - Changing a rule is the user's decision. Price the options and let them choose.

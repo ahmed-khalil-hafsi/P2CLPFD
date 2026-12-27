@@ -95,6 +95,16 @@ def fix(row: dict) -> str:
     return f"{verb} {name} to {limit(kind, enough)}{was}"
 
 
+def no_award_because(reason: dict) -> str:
+    """Why a what-if has no award, in a sentence or two."""
+    parts, said = reason["parts"], []
+    if parts:
+        said.append(f"{listed(parts, 5)} cannot be sourced under {'its' if len(parts) == 1 else 'their'} own rules.")
+    if reason["across_parts"]:
+        said.append("The limits across parts cannot all hold" + (" either." if parts else "."))
+    return "No award satisfies every rule. " + " ".join(said)
+
+
 def listed(items: list, most: int = 3, joiner: str = "and") -> str:
     """"a, b and c", or "a, b, c and 7 more"."""
     items = [str(i) for i in items]

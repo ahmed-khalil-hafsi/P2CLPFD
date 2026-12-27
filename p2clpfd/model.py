@@ -520,6 +520,11 @@ _BASIS = re.compile(r"\b(per|pro|für|par|pour)\s+\d[\d.,]*|/\s*\d{2,}|\bper\s+(
                     r"\bprice (unit|basis)\b", re.I)
 
 
+#: What to do about such a remark, before and after someone has corrected the data.
+UNSETTLED = "It was not applied: if it changes the price, correct the price."
+SETTLED = "Check that the corrections cover it."
+
+
 def _note_remarks(table: Table, event: Event, heading: str) -> None:
     """What the comments say. The solver cannot act on them, but a reader can."""
     said: dict[str, int] = {}
@@ -532,8 +537,8 @@ def _note_remarks(table: Table, event: Event, heading: str) -> None:
             whose[line] = named if whose.get(line, named) == named else ["", named[1]]
     basis = {text: line for text, line in said.items() if _BASIS.search(text)}
     for text, line in list(basis.items())[:5]:
-        event.note(f"{table.row_word.capitalize()} {line} ({' on '.join(filter(None, whose[line]))}) has the remark {text!r}. It was not applied: "
-                   f"if it changes the price, correct the price.", kind="price_basis")
+        event.note(f"{table.row_word.capitalize()} {line} ({' on '.join(filter(None, whose[line]))}) has the remark "
+                   f"{text!r}. {UNSETTLED}", kind="price_basis")
     rest = [f"{text!r} ({table.row_word} {line})" for text, line in said.items() if text not in basis]
     if rest:
         more = f", and {len(rest) - 8} more" if len(rest) > 8 else ""

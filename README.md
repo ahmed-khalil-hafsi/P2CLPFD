@@ -62,7 +62,8 @@ Start with `p2clpfd sample`, which writes an example `quotes.csv`.
 | What rules did it read? | `p2clpfd rules quotes.csv` |
 | How did the rules narrow it down? | `p2clpfd trace quotes.csv` |
 | When should I buy? ([needs a `period` column](https://github.com/ahmed-khalil-hafsi/P2CLPFD/blob/main/examples/sample_multiperiod.csv)) | `p2clpfd plan forecast.csv` |
-| Something I can send | `p2clpfd report quotes.csv -o award.html` |
+| Something I can file or send to a colleague | `p2clpfd report quotes.csv -o award.html` |
+| Does a saved award still hold? | `p2clpfd verify award.html quotes.csv` |
 
 Every command takes `--json`. A file named `-` is read from stdin. Exit codes: 0 answered, 1 no award is possible or
 the data has an error, 2 bad input, 3 out of time.
@@ -154,6 +155,18 @@ optimizer. And every award is checked against your rules again before you see it
 **Where it stops.** A cap across hundreds of parts combined with minimum orders and tooling charges can take longer than
 the time limit (60 seconds, `--time-limit`) to prove. You then get the best award found and the most that could still be
 saved, and it is never called optimal. Capping a supplier's share of spend, rather than of units, is not supported.
+
+## In a company
+
+- **Nothing leaves the machine.** No network calls, no telemetry, no account, no Python dependencies.
+- **Quote files are not trusted.** Oversized, malformed and disguised input is refused with a reason.
+- **An award can be checked later.** A report carries the checksum of its quote file, and `p2clpfd verify` applies every
+  rule again in separate code, adds the total up and solves once more.
+- **An agent can be fenced in.** The MCP server reads quote files, writes reports and does nothing else.
+- **The license is GPL v3.** Using and changing it inside your company carries no duty to publish. Distributing it does.
+
+Prices given to an agent do reach that agent's model provider. [SECURITY.md](https://github.com/ahmed-khalil-hafsi/P2CLPFD/blob/main/SECURITY.md) has the details,
+the limits, and what has not been done, such as an outside audit.
 
 ## When to use something else
 

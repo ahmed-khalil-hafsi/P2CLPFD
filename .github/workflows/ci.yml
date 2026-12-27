@@ -21,11 +21,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest]
+        os: [ubuntu-24.04, macos-latest, windows-latest]
         python-version: ["3.9", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -37,7 +37,12 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install swi-prolog
 
+      - name: Install SWI-Prolog (Windows)
+        if: runner.os == 'Windows'
+        run: choco install swi-prolog -y --no-progress
+
       - name: Install and use it from outside the repository
+        shell: bash
         run: |
           pip install .
           cd "$RUNNER_TEMP"
@@ -48,13 +53,29 @@ jobs:
       - name: Tests
         run: python -m unittest discover -s tests -t .
 
+  container:
+    name: container image, offline and read-only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: docker build -t p2clpfd .
+      - name: Use it without network, without root and without a writable disk
+        run: |
+          run() { docker run --rm -i --network none --read-only --cap-drop ALL -v "$PWD/examples:/data:ro" p2clpfd "$@"; }
+          run doctor
+          run sample.csv
+          run report sample.csv > award.html
+          grep -q "Sourcing award" award.html
+          echo '{"jsonrpc":"2.0","id":1,"method":"ping"}' | run mcp | grep -q '"id": 1'
+
   highs:
     name: agreement with HiGHS
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
       - run: sudo apt-get update && sudo apt-get install -y swi-prolog-nox

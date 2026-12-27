@@ -7,11 +7,13 @@ two agreeing on hundreds of random events is evidence about both.
 
 import itertools
 import random
+import subprocess
 import unittest
 from fractions import Fraction
 from math import ceil, floor
 
 from p2clpfd import Solver
+from p2clpfd.engine import SERVER, find_swipl
 
 CASES = 400
 
@@ -511,6 +513,17 @@ class TestAgainstBruteForce(unittest.TestCase):
                     self.assertAlmostEqual(above["tco"], today)
                     checked += 1
         self.assertGreater(checked, 20)
+
+    def test_a_settled_price_is_final_even_if_time_ran_out(self):
+        """Asked of the engine directly: which quote time runs out on is not up to the test."""
+        ops = SERVER.with_name("ops.pl").as_posix()
+        for state, final in (("in(-1r100, 0-a)", True), ("in(499r100, 5-a)", True), ("in(4, 5-a)", False),
+                             ("in(-1r100, 1r100-a)", False)):
+            goal = f"use_module('{ops}'), ops:settled(1r100, {state}, S), functor(S, F, _), write(F)"
+            out = subprocess.run([find_swipl(), "-f", "none", "-q", "-g", goal, "-t", "halt"],
+                                 capture_output=True, text=True, timeout=60)
+            with self.subTest(state=state):
+                self.assertEqual(out.stdout, "won" if final else "in", out.stderr)
 
     def test_a_price_cut_short_wins_and_the_one_above_it_loses(self):
         rng = random.Random(1)

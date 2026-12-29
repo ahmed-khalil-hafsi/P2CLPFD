@@ -61,6 +61,17 @@ class TestNoAward(unittest.TestCase):
             with self.subTest(command=command):
                 cli(*command, path, expect=NO_AWARD)
 
+    def test_every_answer_carries_the_doubts_about_the_file(self):
+        path = write(self, "part,supplier,demand,unit_cost\na,Acme GmbH,10,4\nb,ACME,10,4\n")
+        for command in (["solve"], ["sensitivity"], ["targets"], ["rules"], ["why"]):
+            with self.subTest(command=command[0]):
+                named = ["ACME", "b"] if command == ["why"] else []
+                self.assertEqual(len(cli_json(*command, path, *named)["data_warnings"]), 1)
+                fixed = cli_json(*command, path, *named, "--fix", "supplier='Acme GmbH' rename=ACME")
+                self.assertNotIn("data_warnings", fixed)
+        self.assertIn("Check the data before you use this", cli("solve", path).stdout)
+        self.assertNotIn("Check the data before", cli("solve", TINY).stdout)
+
     def test_diagnose_gives_the_smallest_fix(self):
         report = cli_json("diagnose", write(self, BLOCKED), expect=NO_AWARD)
         fixes = {f["supplier"]: f["enough"] for f in report["parts"][0]["fixes"]}

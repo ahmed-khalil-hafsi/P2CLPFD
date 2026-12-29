@@ -92,6 +92,12 @@ def _out(text: str) -> None:
 
 def _show(args: argparse.Namespace, payload: Any, text: str) -> None:
     """The same answer, as JSON for a program or as text for a person."""
+    # advise and validate have these among their findings.
+    doubts = [] if getattr(args, "func", None) in (cmd_advise, cmd_validate) else getattr(args, "doubts", [])
+    if doubts:
+        payload = {**payload, "data_warnings": doubts}
+        text += ("\n\nCheck the data before you use this:\n" + "\n".join(f"  - {d}" for d in doubts)
+                 + "\nCorrect it with --fix, or see p2clpfd validate.")
     _out(json.dumps(payload, indent=2, ensure_ascii=False) if args.json else text)
 
 
@@ -105,6 +111,7 @@ def _load(args: argparse.Namespace) -> Solver:
         solver.correct(args.fix)
     if getattr(args, "increment", None):
         solver.set_award_grid(args.increment)
+    args.doubts = solver.data_warnings()
     return solver
 
 

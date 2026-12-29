@@ -21,8 +21,8 @@ from . import __version__
 from .errors import P2CLPFDError
 from .model import COLUMNS
 from .safety import allowed_path, clean_name, write_whole
-from .solver import DEFAULT_TIME_LIMIT, Solver
-from .text import fix, money, no_award_because, proof, share
+from .solver import BUYERS_RULES, DEFAULT_TIME_LIMIT, LIFTABLE, Solver
+from .text import broken, fix, listed, money, no_award_because, proof, share, units
 
 MODERN = "2026-07-28"
 LEGACY = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -37,7 +37,8 @@ P2CLPFD finds the cheapest way to split purchases across suppliers under sourcin
 Give any tool the user's quote file. Start with get_advice. Put rules the user told you, or that sit elsewhere in \
 the file, and fixes to the data into corrections, and pass the same corrections on every call. \
 Never treat an answer with data_warnings as final: settle them first. \
-If no award is possible, diagnose lists the ways out and what each costs. Call read_rules to confirm the rules with \
+If no award is possible, diagnose lists the ways out and what each costs, and find_exceptions the cheapest places to \
+break a rule. Call read_rules to confirm the rules with \
 the user before they act. Quote say_to_user sentences as they are, and never estimate \
 a cost, saving or winning price: ask a tool for it."""
 
@@ -45,6 +46,7 @@ a cost, saving or winning price: ask a tool for it."""
 MOST_PARTS = 40
 MOST_FIXES = 12
 MOST_MOVES = 6
+MOST_EXCEPTIONS = 12
 
 # ── tools ─────────────────────────────────────────────────────────────────
 
@@ -114,6 +116,7 @@ def _schema(properties: dict, *required: str, solves: bool = True) -> dict:
     }
 
 
+_LIFTABLE = {"type": "array", "items": {"type": "string", "enum": list(LIFTABLE)}}
 _WHO = {
     "supplier": {"type": "string", "description": "Supplier name as in the data."},
     "part": {"type": "string", "description": "Part name as in the data."},
@@ -208,6 +211,18 @@ TOOLS = [
         _schema({}),
     ),
     _tool(
+        "find_exceptions", "Where to break a rule",
+        "Answers 'how close can we get?' when a rule cannot hold on every part, and 'where would an exception pay?' when "
+        "it can. Finds the cheapest award for each number of exceptions, starting with the fewest possible, and says "
+        "which supplier would break the rule on which part. An exception is one supplier on one part. Put the rule "
+        "itself in corrections. Use this instead of trying exceptions one by one.",
+        _schema({"rules": {**_LIFTABLE, "description": f"The rules that may be broken. Left out: {', '.join(BUYERS_RULES)}. "
+                                                      "Name only the rule the user asked about, so that no other is broken."},
+                 "counts": {"type": "array", "items": {"type": "integer", "minimum": 0},
+                            "description": "Price these numbers of exceptions. Left out: the fewest possible, and 1, 2, 4 "
+                                           "and 8 more."}}),
+    ),
+    _tool(
         "validate_data", "Check the data",
         "Finds problems before anyone trusts a number: columns that were not recognised, capacity below demand, "
         "text on other sheets and in comments, one supplier spelled two ways, prices far from the others, minimum "
@@ -242,6 +257,13 @@ TOOLS = [
             "type": "object",
             "properties": {
                 **_DATA, "corrections": _CORRECTIONS, "changes": _CHANGES_IN_SHORT,
+                "exceptions": {
+                    "type": "object",
+                    "description": "Save an award from find_exceptions: the rules that may be broken, and how many times.",
+                    "properties": {"rules": _LIFTABLE, "count": {"type": "integer", "minimum": 0}},
+                    "required": ["rules", "count"],
+                    "additionalProperties": False,
+                },
                 "output_path": {"type": "string", "description": "Absolute path of the .csv file to write."},
                 "overwrite": {"type": "boolean", "description": "Replace an award written earlier. Default false."},
                 **_LIMITS,
@@ -442,9 +464,9 @@ def _moved(before: dict, after: dict) -> dict:
                 for award in (before, after))
     parts: dict[str, dict] = {}
     for part, supplier in sorted({*was, *now}):
-        units = now.get((part, supplier), 0) - was.get((part, supplier), 0)
-        if units:
-            parts.setdefault(part, {})[supplier] = units
+        change = now.get((part, supplier), 0) - was.get((part, supplier), 0)
+        if change:
+            parts.setdefault(part, {})[supplier] = change
     largest = sorted(parts.items(), key=lambda p: -max(p[1].values(), default=0))
     return {"parts": len(parts), "largest": [{"part": p, "units": u} for p, u in largest[:MOST_MOVES]]}
 
@@ -481,7 +503,59 @@ def _diagnose(args: dict) -> dict:
             group["fixes"] = group["fixes"][:MOST_FIXES]
     if report["status"] == "feasible":
         report["say_to_user"] = "An award is possible, so nothing needs fixing."
+    elif not report.get("complete", True):
+        report["incomplete"] = ("Time ran out before every change was tried. The ones listed work, and others may too. Do not "
+                                "say that no single change is enough.")
     return report
+
+
+def _exception(award: dict) -> str:
+    return (f"{award['part']} from {award['supplier']}, {units(award['qty'])} units: "
+            f"{'; '.join(broken(b) for b in award['breaks'])}")
+
+
+def _proof_with_exceptions(award: dict) -> str:
+    made = award["allowed"]
+    most = "however many exceptions are made" if made is None else f"with at most {made} exception{'' if made == 1 else 's'}"
+    return proof(award).replace("satisfies the rules", f"exists {most}")
+
+
+def _find_exceptions(args: dict) -> dict:
+    report = _load(args).exceptions(args.get("rules"), counts=args.get("counts"))
+    out: dict = {"status": report["status"], "rules_that_may_be_broken": report["rules"],
+                 "fewest_possible": report["fewest"], "options": []}
+    for award in report["options"]:
+        made = award["awards_that_break_a_rule"]
+        row = {"exceptions": award["exceptions"], "tco": award["tco"], "proof": _proof_with_exceptions(award),
+               "where": [_exception(a) for a in made[:MOST_EXCEPTIONS]], "suppliers": _shares(award)}
+        if len(made) > MOST_EXCEPTIONS:
+            row["where_not_listed"] = len(made) - MOST_EXCEPTIONS
+        out["options"].append(row)
+    options = report["options"]
+    if report["status"] == "infeasible":
+        out["say_to_user"] = "No award is possible, however many exceptions are made to these rules."
+        out["next"] = "Another rule stands in the way too. Call diagnose, or allow exceptions to more rules."
+    elif not options:
+        out["say_to_user"] = "No award was found in the time allowed, and none was ruled out."
+    elif report["fewest"] is None:
+        out["say_to_user"] = "The fewest exceptions possible were not proven in the time allowed. Fewer may be enough."
+    elif report["fewest"]:
+        out["say_to_user"] = (f"The rule cannot hold everywhere. At least {report['fewest']} "
+                              f"exception{'s are' if report['fewest'] > 1 else ' is'} needed.")
+    elif not options[-1]["exceptions"]:
+        out["say_to_user"] = "No exception is needed, and none would save anything."
+    if options and options[-1]["allowed"] is None and options[-1]["exceptions"]:
+        out["last_option"] = "It has no limit on exceptions, so more would save nothing."
+    if report["not_covered"]:
+        out["not_covered"] = (f"The number of suppliers was kept on {listed(report['not_covered'], 5)}, where more than two "
+                              f"are asked for.")
+    if options:
+        out["next"] = ("Let the user choose. write_award saves an option with exceptions set to the rules and its number of "
+                       "exceptions.")
+        out["counting"] = ("One supplier on one part is one exception, so a part with two such suppliers counts twice. If the "
+                           "user counts parts, such as 'six late items', also price lifting the rule on just the parts of an "
+                           "option with compare_scenarios: it can cost less. Then say it is the best found, not proven.")
+    return out
 
 
 def _solve_multiperiod(args: dict) -> dict:
@@ -506,15 +580,26 @@ def _write_award(args: dict) -> dict:
     path = allowed_path(args["output_path"], write=True, kinds=(".csv",))
     if os.path.exists(path) and not args.get("overwrite"):
         raise ToolError(f"{path} already exists. Choose another name, or pass overwrite if the user agrees.")
-    award = _load(args).solve(changes=args.get("changes"))
+    wanted = args.get("exceptions")
+    if wanted:
+        report = _load(args).exceptions(wanted["rules"], counts=[wanted["count"]], changes=args.get("changes"))
+        # Other numbers come back too, such as the fewest that allow an award.
+        award = max((o for o in report["options"] if o["exceptions"] <= wanted["count"]),
+                    key=lambda o: o["exceptions"], default=None)
+        if award is None and report["options"]:
+            return {"status": "infeasible", "fewest_possible": report["fewest"],
+                    "say_to_user": f"No award was found with at most {wanted['count']} exceptions, so nothing was saved."}
+    else:
+        award = _load(args).solve(changes=args.get("changes"))
     if award is None:
         return dict(_NO_AWARD)
+    said: dict = {"exceptions": [_exception(a) for a in award["awards_that_break_a_rule"]]} if wanted else {}
     write_whole(path, award_csv(award))
     back = sum(r["saving"] for r in award.get("rebates", []))
-    said = {"before_rebates": f"The lines in the file add up to {money(award['tco'] + back)}. Rebates of {money(back)} come "
+    said |= {"before_rebates": f"The lines in the file add up to {money(award['tco'] + back)}. Rebates of {money(back)} come "
                               f"off that. Tell the user, because the file does not show them."} if back else {}
-    return {**said, "status": "ok", "written_to": path, "tco": award["tco"], "optimal": award["optimal"], "proof": proof(award),
-            "parts": len(award["allocations"]), "lines": sum(len(a["suppliers"]) for a in award["allocations"]),
+    return {**said, "status": "ok", "written_to": path, "tco": award["tco"], "optimal": award["optimal"],
+            "proof": _proof_with_exceptions(award) if wanted else proof(award), "parts": len(award["allocations"]), "lines": sum(len(a["suppliers"]) for a in award["allocations"]),
             "suppliers": _shares(award)}
 
 
@@ -542,6 +627,7 @@ _HANDLERS: dict[str, Callable[[dict], dict]] = {
     "analyze_sensitivity": _analyze_sensitivity,
     "compare_scenarios": _compare_scenarios,
     "diagnose": _diagnose,
+    "find_exceptions": _find_exceptions,
     "validate_data": lambda args: _load(args).validate(),
     "read_rules": lambda args: _load(args).rules(),
     "solve_multiperiod": _solve_multiperiod,

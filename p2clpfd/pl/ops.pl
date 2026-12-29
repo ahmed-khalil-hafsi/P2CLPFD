@@ -87,16 +87,19 @@ result_json(award(St,C,B,Award), Res) :-
     award_lines(single, Award, Lines),
     findall(_{part:P, suppliers:Rows},
             ( member(P-_, Award),
-              findall(_{supplier:S, qty:Q, unit_cost:UJ, subtotal:VJ, fixed_cost:FJ},
-                      ( member(line(P,S,_,Q,U,F), Lines),
-                        V is Q*U, mnum(U,UJ), mnum(V,VJ), mnum(F,FJ) ),
+              findall(Row,
+                      ( member(line(P,S,O,Q,U,F), Lines),
+                        V is Q*U, mnum(U,UJ), mnum(V,VJ), mnum(F,FJ),
+                        Row0 = _{supplier:S, qty:Q, unit_cost:UJ, subtotal:VJ, fixed_cost:FJ},
+                        ( O = b(Name) -> put_dict(bundle, Row0, Name, Row) ; Row = Row0 ) ),
                       Rows) ),
             As),
-    findall(_{supplier:S, volume:Q, threshold:T, pct:PJ, saving:SJ},
-            ( model:rebate(S,T,Ppm), supplier_units(Award,S,Q), Q >= T,
-              findall(V, ( member(line(_,S,_,Q1,U,F), Lines), V is Q1*U+F ), Vs),
-              model:sum_rationals(Vs, 0, Sum),
-              Sav is Sum*Ppm rdiv 1000000, mnum(Sav,SJ), pct(Ppm,P0), num(P0,PJ) ),
+    findall(_{supplier:S, basis:Basis, volume:Q, spend:VJ, threshold:TJ, pct:PJ, saving:SJ},
+            ( distinct(S, rebate_level(S,_,_,_)),
+              supplier_units(Award,S,Q), supplier_spend(Award,S,V), rebate_earned(S,Q,V,Ppm), Ppm > 0,
+              once(rebate_level(S,Basis,T,Ppm)),
+              ( Basis == units -> TJ = T ; mnum(T,TJ) ),
+              Sav is V*Ppm rdiv 1000000, mnum(V,VJ), mnum(Sav,SJ), pct(Ppm,P0), num(P0,PJ) ),
             Rb),
     mnum(C, CJ), mnum(B, BJ),
     Res = _{status:St, tco:CJ, bound:BJ, allocations:As, rebates:Rb}.
@@ -121,6 +124,7 @@ unapplied(share_max) :- once(( model:share_max(_,_,F), F < 1000000 )).
 unapplied(min_award_pct) :- once(( model:min_award(_,F), F > 0 )).
 unapplied(supplier_count) :- once(( model:min_suppliers(_,N), N > 1 ; model:dual_source(_) ; model:max_suppliers(_,_) )).
 unapplied(share_increment) :- once(step_of(_, _)).
+unapplied(bundle) :- once(model:bundle_cost(_,_,_,_)).
 
 %% ------------------------------------------------------------------ %%
 %%  levers: what each binding rule costs                               %%
@@ -152,7 +156,7 @@ classify(B, K-B) :- ( B = b(_,_,P,_,_), P == null -> K = 0 ; K = 1 ).
 %  Do the rules that span parts cost anything at all? If not, a rule on one
 %  part can be priced by re-solving that part alone.
 portfolio_free(Cost, DL, Free) :-
-    (   \+ ( model:rebate(_,_,X), X > 0 ),
+    (   \+ rebate_level(_,_,_,_), \+ model:bundle_cost(_,_,_,_),
         snapshot(( patch_facts([[add,ignore_portfolio]]),
                    solve_model([deadline(DL)], award(optimal, C, _, _)) )),
         C =:= Cost
@@ -188,6 +192,22 @@ binding(A, b(max_route_share,R,null,Q,M)) :-
     model:max_route_share(R,M), M < 1000000, route_units(A,R,Q), Q > 0,
     share_units(M,C), Q =:= C.
 
+%  Spend comes in jumps, so a limit on it counts as pressed from 90% on.
+binding(A, b(spend_cap,S,null,V,M)) :-
+    model:spend_cap(S,M), supplier_spend(A,S,V), V > 0, 10*V >= 9*M.
+binding(A, b(spend_share_cap,S,null,X,M)) :-
+    once(model:spend_share_cap(_,_)), total_spend(A,T), T > 0,
+    model:spend_share_cap(S,M), M < 1000000, supplier_spend(A,S,V), X is V*1000000 rdiv T, X > 0, 10*X >= 9*M.
+binding(A, b(group_share_max,G,null,X,M)) :-
+    model:group_share_max(G,M), M < 1000000, group_part(A,G,X), X > 0, 10*X >= 9*M.
+binding(A, b(group_share_min,G,null,X,M)) :-
+    model:group_share_min(G,M), M > 0, group_part(A,G,X), 10*X =< 11*M.
+binding(A, b(min_total_award,S,null,V,M)) :-
+    model:min_total_award(S,M), supplier_spend(A,S,V), V > 0, 10*V =< 11*M.
+binding(A, b(max_total_suppliers,null,null,N,N)) :-
+    model:max_total_suppliers(N), suppliers_used(A,N).
+
+group_part(A, G, X) :- total_spend(A,T), T > 0, group_spend(A,G,V), X is V*1000000 rdiv T.
 route_units(A, R, Q) :-
     findall(X, ( model:supplier_route(S,R), supplier_units(A,S,X) ), Xs), sum_list(Xs, Q).
 
@@ -211,8 +231,7 @@ relaxed_cost(b(_,_,P,_,_), Es, Cost, A, true, DL, C1) :-
     snapshot(( patch_facts(Es),
                solve_model([parts([P]), deadline(DL)], award(optimal, New, _, [P-Ls1])),
                selectchk(P-_, A, P-Ls1, A1),
-               \+ award_violation(A1, supplier(_,_)),
-               \+ award_violation(A1, route(_,_)) )), !,
+               \+ cross_violation(A1, _) )), !,
     C1 is Cost - Old + New.
 relaxed_cost(_, Es, Cost, _, _, DL, C1) :-
     snapshot(( patch_facts(Es), solve_checked([deadline(DL), max_cost(Cost)], R) )),
@@ -232,6 +251,13 @@ relax(b(max_route_share,R,_,_,M), St, N, [[set,max_route_share,R,N]]) :- points(
 relax(b(min_suppliers,_,P,_,C), _, N, [[del,dual_source,P],[set,min_suppliers,P,N]]) :- N is C-1.
 relax(b(max_suppliers,_,P,_,C), _, N, [[set,max_suppliers,P,N]]) :- N is C+1.
 
+relax(b(spend_cap,S,_,_,M), St, N, [[set,spend_cap,S,N]]) :- ( St == auto -> N is M*11 rdiv 10 ; N is M*101 rdiv 100 ).
+relax(b(min_total_award,S,_,_,M), St, N, [[set,min_total_award,S,N]]) :- ( St == auto -> N is M*9 rdiv 10 ; N is M*99 rdiv 100 ).
+relax(b(spend_share_cap,S,_,_,M), St, N, [[set,spend_share_cap,S,N]]) :- points(St,D), N is min(1000000,M+D).
+relax(b(group_share_max,G,_,_,M), St, N, [[set,group_share_max,G,N]]) :- points(St,D), N is min(1000000,M+D).
+relax(b(group_share_min,G,_,_,M), St, N, [[set,group_share_min,G,N]]) :- points(St,D), N is max(0,M-D).
+relax(b(max_total_suppliers,_,_,_,C), _, N, [[set,max_total_suppliers,N]]) :- N is C+1.
+
 up(C, auto, N) :- !, N is C + max(1, C // 10).
 up(C, St, N) :- N is C + St.
 down(C, auto, N) :- !, N is C - max(1, C // 10).
@@ -239,16 +265,24 @@ down(C, St, N) :- N is max(0, C - St).
 points(auto, 50000) :- !.
 points(_, 10000).
 
-share_rule(R) :- memberchk(R, [share_min,share_max,min_award,max_global_share,max_route_share]).
-limit_json(R, V, J) :- ( share_rule(R) -> pct(V,X), num(X,J) ; J = V ).
+share_rule(R) :- memberchk(R, [share_min,share_max,min_award,max_global_share,max_route_share]), !.
+share_rule(R) :- spend_share_rule(R).
+spend_share_rule(R) :- memberchk(R, [spend_share_cap,group_share_max,group_share_min]).
+money_rule(R) :- memberchk(R, [spend_cap,min_total_award]).
+limit_json(R, V, J) :-
+    ( share_rule(R) -> pct(V,X), num(X,J) ; money_rule(R) -> mnum(V,J) ; J = V ).
 
 rule_json(R, Who, P, J) :-
     (   memberchk(R, [route_capacity,max_route_share])
     ->  J = _{constraint:R, supplier:null, part:null, route:Who}
+    ;   memberchk(R, [group_share_max,group_share_min])
+    ->  J = _{constraint:R, supplier:null, part:null, group:Who}
     ;   J = _{constraint:R, supplier:Who, part:P}
     ).
 binding_json(b(R,S,P,U,L), J) :-
-    rule_json(R,S,P,J0), limit_json(R,L,LJ), J = J0.put(_{used:U, limit:LJ}).
+    rule_json(R,S,P,J0), limit_json(R,L,LJ),
+    ( ( spend_share_rule(R) ; money_rule(R) ) -> limit_json(R,U,UJ) ; UJ = U ),
+    J = J0.put(_{used:UJ, limit:LJ}).
 lever_json(b(R,S,P,_,L), New, C1, Sv, J) :-
     rule_json(R,S,P,J0), limit_json(R,New,NJ), limit_json(R,L,LJ), mnum(C1,CJ), mnum(Sv,SJ),
     J = J0.put(_{limit:LJ, relaxed_limit:NJ, new_tco:CJ, savings:SJ}).
@@ -315,8 +349,7 @@ win_price(S, P, Cost, Award, Free, DL, W) :-
     (   (   Free == true,
             discount_needed([parts([P])], S, P, Lo, none, DL, Off, [_-Ls]),
             selectchk(P-_, Award, P-Ls, Mixed),
-            \+ award_violation(Mixed, supplier(_,_)),
-            \+ award_violation(Mixed, route(_,_))
+            \+ cross_violation(Mixed, _)
         ->  true
         ;   discount_needed([], S, P, Lo, Cost, DL, Off, _)
         )
@@ -344,20 +377,44 @@ discount_needed(Opts, S, P, Lo, Cost, DL, Off, A) :-
         snapshot(( patch_facts([[set,at_least,P,S,Lo]]),
                    solve_model([deadline(DL)|Opts], award(_, _, _, A0)) )),
         needed(A0, S, P, Goal, Off0),
-        sharpen(12, S, P, Goal, Opts, DL, Off0-A0, Off-A) )).
+        sharpen(12, S, P, Goal, Opts, DL, Off0-A0, Off-A),
+        legal_at(Off, S, P, Opts, A) )).
 
+%  A lower price changes shares of spend, so an award can keep the rules at
+%  one discount and break them at another.
+legal_at(Off, S, P, Opts, A) :-
+    (   Opts \== [] -> true
+    ;   snapshot(( patch_facts([[set,price_shift,S,P,Off]]), \+ cross_violation(A, _) )) ).
+
+%! needed(+Award, +S, +P, +Goal, -Off) is semidet.
+%  The smallest discount at which this award costs no more than Goal. A lower
+%  price also lowers the supplier's spend, which can lose a rebate level, so
+%  the cost is priced again at each step until it really gets there.
 needed(A, S, P, Goal, Off) :-
-    award_total(single, A, C0),
-    snapshot(( patch_facts([[set,price_shift,S,P,1]]), award_total(single, A, C1) )),
-    Off is max(0, (C0 - Goal) rdiv (C0 - C1)).
+    memberchk(P-Ls, A), memberchk(S-Os, Ls),
+    findall(Q, ( member(O-Q, Os), integer(O) ), Qs), sum_list(Qs, Units), Units > 0,
+    reach(20, A, S, P, Units, Goal, 0, Off).
+
+reach(N, A, S, P, Units, Goal, Off0, Off) :-
+    snapshot(( patch_facts([[set,price_shift,S,P,Off0]]),
+               award_total(single, A, C),
+               supplier_units(A, S, Q), supplier_spend(A, S, V),
+               ( rebate_level(S,_,_,_), rebate_earned(S, Q, V, Ppm) -> true ; Ppm = 0 ) )),
+    (   C =< Goal
+    ->  Off = Off0
+    ;   N > 0, N1 is N-1,
+        Off1 is Off0 + (C - Goal)*1000000 rdiv (Units*(1000000-Ppm)),
+        reach(N1, A, S, P, Units, Goal, Off1, Off)
+    ).
 
 sharpen(0, _, _, _, _, _, Best, Best) :- !.
 sharpen(N, S, P, Goal, Opts, DL, Off0-A0, Best) :-
     (   Off0 > 0, get_time(T), T < DL,
         snapshot(( patch_facts([[set,price_shift,S,P,Off0]]),
                    solve_model([deadline(DL)|Opts], award(_, C, _, A)) )),
-        C < Goal, pair_units(A, P, S, Q), Q > 0
-    ->  needed(A, S, P, Goal, Off1), N1 is N-1,
+        C < Goal, pair_units(A, P, S, Q), Q > 0,
+        needed(A, S, P, Goal, Off1), legal_at(Off1, S, P, Opts, A)
+    ->  N1 is N-1,
         sharpen(N1, S, P, Goal, Opts, DL, Off1-A, Best)
     ;   Best = Off0-A0
     ).
@@ -388,7 +445,7 @@ targets(Req, DL, Res) :-
     ;   none_status(R, St), Res = _{status:St, targets:[], not_priced:0}
     ).
 
-cost_pair(S, P) :- distinct(S, ( model:cost(S,P,_) ; model:tier(S,P,_,_) )).
+cost_pair(S, P) :- distinct(S, ( model:cost(S,P,_) ; model:tier(S,P,_,_) ; model:bundle_cost(S,_,P,_) )).
 
 target_rows([], _, _, _, _, [], N, N).
 target_rows([S-P|T], Cost, A, Free, DL, Out, N0, N) :-
@@ -418,6 +475,7 @@ unq(J, V) :- ( is_dict(J) -> get_dict('$q', J, [N,D]), V is N rdiv D ; V = J ).
 %  costs. Loosening a rule on one part can free the volume a rule across
 %  parts is short of, so those are tried as well.
 diagnose(DL, Res) :-
+    nb_setval(gave_up, false),
     snapshot(( patch_facts([[add,ignore_portfolio]]),
         blocked(DL, Bad),
         length(Bad, NB),
@@ -440,11 +498,22 @@ diagnose(DL, Res) :-
     ;   fixes(null, [deadline(DL)], DL, Fs0),
         fixes(any, [deadline(DL)], DL, Fs1),
         append(Fs0, Fs1, Fs),
-        get_time(T), ( T < DL -> All = true ; All = false ),
+        get_time(T), nb_getval(gave_up, Short),
+        ( T < DL, Short == false -> All = true ; All = false ),
         Res = _{status:portfolio_blocked, fixes:Fs, complete:All}
     ).
 
-solvable(Opts) :- solve_model(Opts, award(_,_,_,_)).
+solvable(Opts) :- solve_model([any_award|Opts], award(_,_,_,_)).
+
+%  The same, with a twentieth of the time left. Close to the limit that works
+%  the question is hardest, and one such try must not use up all the others'
+%  time. Without an answer the change counts as not enough, which is safe,
+%  and the list of fixes is reported as incomplete.
+probe(Opts, DL) :-
+    get_time(T), T1 is T + (DL - T) / 20,
+    solve_model([deadline(T1),any_award|Opts], R),
+    ( R = unknown(_) -> nb_setval(gave_up, true) ; true ),
+    R = award(_,_,_,_).
 
 %  The parts that their own rules make impossible.
 blocked(DL, Bad) :-
@@ -491,7 +560,7 @@ max_supply(P, Sup) :-
 fixes(P, Opts, DL, Fs) :-
     findall(J, ( removable(P, Rule, Who, On, Lim, Es, Move),
                  get_time(T), T < DL,
-                 snapshot(( patch_facts(Es), solve_model(Opts, award(_,_,_,_)) )),
+                 snapshot(( patch_facts(Es), probe(Opts, DL) )),
                  least_move(Move, Opts, DL, New),
                  fix_cost(P, Es, Move, New, Opts, Tco),
                  rule_json(Rule, Who, On, J0),
@@ -503,7 +572,8 @@ fixes(P, Opts, DL, Fs) :-
 fix_cost(P, Es0, Move, New, Opts, Tco) :-
     (   memberchk(P, [null,any]),
         ( New == null -> Es = Es0 ; Move = move(_,_,Fact), moved(Fact, New, Es) ),
-        snapshot(( patch_facts(Es), solve_model(Opts, award(_,C,_,_)) ))
+        memberchk(deadline(DL), Opts), get_time(T), T1 is T + (DL - T) / 5,
+        snapshot(( patch_facts(Es), solve_model([deadline(T1)|Opts], award(_,C,_,_)) ))
     ->  mnum(C, CJ), Tco = _{tco:CJ}
     ;   Tco = _{}
     ).
@@ -512,6 +582,8 @@ fix_cost(P, Es0, Move, New, Opts, Tco) :-
 %  decision, so it moves as one; parts that allow more already keep it.
 moved([max_lead_time], V, Es) :- !,
     findall([set,max_lead_time,P,V], ( model:max_lead_time(P,X), X < V ), Es).
+moved([spend_share_cap], V, Es) :- !,
+    findall([set,spend_share_cap,S,V], ( model:spend_share_cap(S,X), X < V ), Es).
 moved(Fact, V, [E]) :- append([set|Fact], [V], E).
 
 %  removable(Part, Rule, Who, Part, Limit, EditsThatRemoveIt, Move)
@@ -555,6 +627,30 @@ removable(null, route_capacity, R, null, C, [[del,route_capacity,R,'*']], move(C
 removable(null, max_route_share, R, null, C, [[del,max_route_share,R,'*']], move(C,1000000,[max_route_share,R])) :-
     model:max_route_share(R,C), C < 1000000.
 
+removable(null, spend_share_cap, null, null, X, [[del,spend_share_cap,'*','*']], move(X,1000000,[spend_share_cap])) :-
+    findall(C, model:spend_share_cap(_,C), Cs), Cs = [_,_|_], min_list(Cs, X), X < 1000000.
+removable(null, spend_share_cap, S, null, C, [[del,spend_share_cap,S,'*']], move(C,1000000,[spend_share_cap,S])) :-
+    model:spend_share_cap(S,C), C < 1000000.
+removable(null, spend_cap, S, null, C, [[del,spend_cap,S,'*']], move(C,M,[spend_cap,S])) :-
+    model:spend_cap(S,C), most_spend(S, M), C < M.
+removable(null, min_total_award, S, null, C, [[del,min_total_award,S,'*']], move(C,0,[min_total_award,S])) :-
+    model:min_total_award(S,C), C > 0.
+removable(null, group_share_max, G, null, C, [[del,group_share_max,G,'*']], move(C,1000000,[group_share_max,G])) :-
+    model:group_share_max(G,C), C < 1000000.
+removable(null, group_share_min, G, null, C, [[del,group_share_min,G,'*']], move(C,0,[group_share_min,G])) :-
+    model:group_share_min(G,C), C > 0.
+removable(null, max_total_suppliers, null, null, C, [[del,max_total_suppliers,'*']], move(C,N,[max_total_suppliers])) :-
+    model:max_total_suppliers(C), suppliers(Ss), length(Ss, N), C < N.
+
+%  What a supplier would bill for all they quoted, at their highest prices.
+most_spend(S, M) :-
+    findall(V, ( model:demand(P,D), findall(X, quoted_price(S,P,X), Xs), Xs \== [], max_list(Xs, X1),
+                 findall(F, ( model:fixed_cost(S,P,F) ; model:bundle_fixed(S,_,P,F) ), Fs), max_list([0|Fs], F1),
+                 V is D*X1 + F1 ), Vs),
+    model:sum_rationals(Vs, 0, M).
+quoted_price(S, P, X) :- price_tiers(S,P,Ts), member(_-C, Ts), landed(S,P,C,X).
+quoted_price(S, P, X) :- model:bundle_cost(S,B,P,_), offer_price(S,P,b(B),1,X).
+
 %  A lead time limit need not go past the slowest quote. A supplier who gave
 %  no lead time stays out at any limit, so then the rule itself has to go.
 slowest(P, X, Move, Fact) :-
@@ -569,18 +665,24 @@ slowest(P, X, Move, Fact) :-
 least_move(none, _, _, null).
 least_move(move(From, To, Fact), Opts, DL, New) :-
     Fact = [N|_],
-    ( share_rule(N) -> G = 1000 ; G = 1 ),
-    Bad is From // G, Good is -((-To) div G),
+    ( share_rule(N) -> G = 1000 ; money_rule(N) -> money_step(From, To, G) ; G = 1 ),
+    Bad is floor(From / G), Good is ceiling(To / G),
     bisect(40, Bad, Good, G, Fact, Opts, DL, X),
     New is X*G.
+%  Money moves in whole currency units, or finer when it is a matter of cents.
+money_step(From, To, G) :-
+    ( model:money_scale(U) -> true ; U = 1 ), G is min(U, max(1, floor(abs(To - From) / 1000))).
 bisect(0, _, Good, _, _, _, _, Good) :- !.
 bisect(_, Bad, Good, _, _, _, _, Good) :- abs(Good-Bad) =< 1, !.
 bisect(_, _, Good, _, _, _, DL, Good) :- get_time(T), T >= DL, !.
 bisect(I, Bad, Good, G, Fact, Opts, DL, X) :-
     Mid is (Bad+Good) // 2, V is Mid*G, I1 is I-1,
     moved(Fact, V, Es),
-    (   snapshot(( patch_facts(Es), solvable(Opts) ))
+    get_time(T0),
+    (   snapshot(( patch_facts(Es), probe(Opts, DL) ))
     ->  bisect(I1, Bad, Mid, G, Fact, Opts, DL, X)
+    ;   get_time(T1), T1 - T0 > 1
+    ->  I2 is min(I1, 2), bisect(I2, Mid, Good, G, Fact, Opts, DL, X)   % hard from here on
     ;   bisect(I1, Mid, Good, G, Fact, Opts, DL, X)
     ).
 
@@ -599,7 +701,7 @@ validate(_{status:Status, issue_count:N, issues:Js}) :-
 issue(no_demand, error, 'Nothing to buy: no part has a demand quantity.'-[]) :-
     \+ ( model:demand(_,D), D > 0 ).
 issue(missing_demand, error, 'Part ~w has prices but no demand quantity, so it will be ignored.'-[P]) :-
-    distinct(P, ( model:cost(_,P,_) ; model:tier(_,P,_,_) )), \+ model:demand(P,_).
+    distinct(P, ( model:cost(_,P,_) ; model:tier(_,P,_,_) ; model:bundle_cost(_,_,P,_) )), \+ model:demand(P,_).
 issue(no_quotes, error, 'Nobody quoted a price for ~w, so it cannot be sourced.'-[P]) :-
     model:demand(P,D), D > 0, \+ quoted(_,P).
 issue(missing_cost, warning, 'Supplier ~w has rules (capacity, minimum order or share) for ~w but no price, so it cannot be awarded any volume.'-[S,P]) :-
@@ -638,12 +740,28 @@ issue(count_conflict, error, '~w needs at least ~D suppliers but allows at most 
 issue(share_increment_not_a_divisor, error, 'Awards are set to ~w% steps, which do not add up to 100%. Use a step that divides 100, such as 5%.'-[V]) :-
     distinct(X, ( model:default_increment(X) ; model:share_increment(_,X) )),
     ( X =< 0 -> true ; 1000000 mod X =\= 0 ), pct_text(X,V).
+issue(spend_shares_below_total, error, 'The caps on share of spend add up to only ~w%, so the event cannot be awarded in full.'-[V]) :-
+    model:demand(_,D), D > 0, !,
+    findall(X, ( suppliers(Ss), member(S,Ss), ( model:spend_share_cap(S,X) -> true ; X = 1000000 ) ), Xs),
+    sum_list(Xs, T), T < 1000000, pct_text(T,V).
+issue(group_empty, error, 'Group ~w must win at least ~w% of spend, but no supplier who quoted is in it.'-[G,V]) :-
+    model:group_share_min(G,X), X > 0, \+ ( model:supplier_group(S,G), quoted(S,_) ), pct_text(X,V).
+issue(group_conflict, error, 'Group ~w must win at least ~w% of spend but at most ~w%. Those cannot both hold.'-[G,A,B]) :-
+    model:group_share_min(G,X), model:group_share_max(G,Y), X > Y, pct_text(X,A), pct_text(Y,B).
+issue(bundle_too_small, warning, '~w cannot win bundle ~w: it needs ~D of ~w, and other rules or their capacity allow ~D. Fill in moq on its row if part of the volume is enough.'-[S,B,Lo,P,Hi]) :-
+    model:bundle_cost(S,B,P,_), model:demand(P,D), bundle_bounds(S,B,P,D,Lo,Hi), Lo > Hi.
+issue(bundle_whole_part, warning, '~w offers ~w only as all of it in bundle ~w, but ~w needs at least ~D suppliers, so that bundle cannot win. Fill in moq on its row if part of the volume is enough.'-[S,P,B,P,N]) :-
+    model:bundle_cost(S,B,P,_), model:demand(P,D), bundle_bounds(S,B,P,D,Lo,_), Lo =:= D, min_count(P,N), N > 1.
+issue(bundle_one_part, warning, 'Bundle ~w from ~w has only one part in it, ~w. Give every part of a bundle the same bundle name.'-[B,S,P]) :-
+    bundle(S,B,[P]).
+issue(bundle_fixed_waived, info, '~w charges a one-off cost for ~w on its own and none in bundle ~w, so the bundle was read as including it.'-[S,P,B]) :-
+    model:bundle_cost(S,B,P,_), model:fixed_cost(S,P,F), F > 0, \+ model:bundle_fixed(S,B,P,_).
 issue(all_suppliers_disqualified, error, 'Every supplier for ~w fails your qualification rules, so it cannot be sourced at all.'-[P]) :-
     model:demand(P,D), D > 0, once(quoted_any(P)), \+ ( cost_pair(S,P), qualified(P,S) ).
 issue(supplier_disqualified, info, 'Supplier ~w is excluded from ~w: ~w.'-[S,P,T]) :-
     excluded(P, S, Ts), atomic_list_concat(Ts, '; ', T).
 
-quoted_any(P) :- model:cost(_,P,_) ; model:tier(_,P,_,_).
+quoted_any(P) :- quoted(_, P), !.
 
 excluded(P, S, Ts) :-
     parts(Ps), member(P, Ps), cost_pair(S,P),
@@ -705,6 +823,20 @@ supplier_rules(S, J) :- findall(K-V, supplier_rule(S,K,V), KV), dict_pairs(J, _,
 supplier_rule(S, global_capacity, V) :- model:global_capacity(S,V).
 supplier_rule(S, max_share_of_total_pct, V) :- model:max_global_share(S,X), pnum(X,V).
 supplier_rule(S, rebate, _{threshold:T, pct:V}) :- model:rebate(S,T,X), pnum(X,V).
+supplier_rule(S, rebates, L) :-
+    findall(_{basis:B, from:TJ, pct:V},
+            ( model:rebate_tier(S,B,T,X), pnum(X,V), ( B == spend -> mnum(T,TJ) ; TJ = T ) ), L), L \== [].
+supplier_rule(S, spend_cap, V) :- model:spend_cap(S,X), mnum(X,V).
+supplier_rule(S, max_share_of_spend_pct, V) :- model:spend_share_cap(S,X), pnum(X,V).
+supplier_rule(S, min_total_award, V) :- model:min_total_award(S,X), mnum(X,V).
+supplier_rule(S, group, G) :- model:supplier_group(S,G).
+supplier_rule(S, bundles, L) :-
+    findall(_{bundle:B, parts:Js},
+            ( bundle(S,B,Ps),
+              findall(_{part:P, unit_cost:CJ, min_qty:Lo, fixed_cost:FJ},
+                      ( member(P,Ps), model:demand(P,D), model:bundle_cost(S,B,P,C), mnum(C,CJ),
+                        bundle_bounds(S,B,P,D,Lo,_), ( model:bundle_fixed(S,B,P,F) -> true ; F = 0 ), mnum(F,FJ) ), Js) ), L),
+    L \== [].
 supplier_rule(S, otif_pct, V) :- model:otif(S,X), pnum(X,V).
 supplier_rule(S, region, R) :- model:region(S,R).
 supplier_rule(S, fx_rate_pct, V) :- model:region(S,R), model:fx_rate(R,X), pnum(X,V).
@@ -715,6 +847,13 @@ supplier_rule(S, route, R) :- model:supplier_route(S,R).
 
 portfolio_rule(min_otif_pct, V) :- model:min_otif(X), pnum(X,V).
 portfolio_rule(default_award_step_pct, V) :- model:default_increment(X), pnum(X,V).
+portfolio_rule(max_total_suppliers, N) :- model:max_total_suppliers(N).
+portfolio_rule(groups, L) :-
+    findall(G, ( model:group_share_min(G,_) ; model:group_share_max(G,_) ), Gs0), sort(Gs0, Gs), Gs \== [],
+    findall(J, ( member(G, Gs), findall(S, model:supplier_group(S,G), Ss),
+                 findall(K-V, ( model:group_share_min(G,X), K = min_share_of_spend_pct, pnum(X,V)
+                              ; model:group_share_max(G,X), K = max_share_of_spend_pct, pnum(X,V) ), KV),
+                 dict_pairs(J, _, [group-G, suppliers-Ss|KV]) ), L).
 portfolio_rule(route_capacity, L) :- findall(_{route:R, capacity:C}, model:route_capacity(R,C), L), L \== [].
 portfolio_rule(route_share_cap, L) :- findall(_{route:R, max_pct:V}, ( model:max_route_share(R,X), pnum(X,V) ), L), L \== [].
 

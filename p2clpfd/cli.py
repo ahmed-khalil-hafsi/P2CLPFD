@@ -115,12 +115,12 @@ def _render_award(award: dict, grid: dict) -> str:
     for part in award["allocations"]:
         rows = [
             [s["supplier"], units(s["qty"]), price(s["unit_cost"]), money(s["subtotal"]),
-             money(s["fixed_cost"]) if s["fixed_cost"] else ""]
+             money(s["fixed_cost"]) if s["fixed_cost"] else "", s.get("bundle", "")]
             for s in part["suppliers"]
         ]
-        headers = ["supplier", "qty", "unit", "subtotal", "one-off"]
-        if not any(row[-1] for row in rows):
-            rows, headers = [row[:-1] for row in rows], headers[:-1]
+        headers = ["supplier", "qty", "unit", "subtotal", "one-off", "bundle"]
+        shown = [i for i in range(len(headers)) if i < 4 or any(row[i] for row in rows)]
+        rows, headers = [[row[i] for i in shown] for row in rows], [headers[i] for i in shown]
         out += [f"\n{part['part']}", _table(rows, headers)]
     for rebate in award.get("rebates", []):
         out.append(f"\n{rebate['supplier']}'s {percent(rebate['pct'])} rebate is earned: -{money(rebate['saving'])}")
@@ -344,10 +344,25 @@ def _supplier_rules(s: dict) -> list:
         out.append(f"can make {money(s['global_capacity'])} in total across parts")
     if "max_share_of_total_pct" in s:
         out.append(f"at most {s['max_share_of_total_pct']}% of total volume")
+    if "max_share_of_spend_pct" in s:
+        out.append(f"at most {s['max_share_of_spend_pct']}% of the award's spend")
+    if "spend_cap" in s:
+        out.append(f"paid at most {money(s['spend_cap'])} in total")
+    if "min_total_award" in s:
+        out.append(f"wins nothing, or at least {money(s['min_total_award'])} in total")
+    if "group" in s:
+        out.append(f"in group {s['group']}")
     if "rebate" in s:
         r = s["rebate"]
         out.append(f"{r['pct']}% back on all its spend from "
                    f"{money(r['threshold'])} units")
+    for r in s.get("rebates", []):
+        out.append(f"{r['pct']}% back on all its spend from {money(r['from'])}" + (" units" if r["basis"] == "units" else " spent"))
+    for b in s.get("bundles", []):
+        inside = [f"{p['part']} at {price(p['unit_cost'])}"
+                  + (f" plus {money(p['fixed_cost'])} one-off" if p.get("fixed_cost") else "")
+                  + f" (from {units(p['min_qty'])})" for p in b["parts"]]
+        out.append(f"bundle {b['bundle']}, all or nothing: {listed(inside, 20)}")
     if "otif_pct" in s:
         out.append(f"on-time delivery {s['otif_pct']}%")
     if "region" in s:
@@ -416,6 +431,13 @@ def _render_rules(rules: dict, path: str) -> str:
         portfolio.append(f"route {r['route']} carries at most {money(r['capacity'])}")
     for r in port.get("route_share_cap") or []:
         portfolio.append(f"route {r['route']} carries at most {r['max_pct']}% of volume")
+    if "max_total_suppliers" in port:
+        portfolio.append(f"at most {port['max_total_suppliers']} suppliers in the whole award")
+    for g in port.get("groups") or []:
+        bounds = [f"{word} {g[key]}%" for word, key in (("at least", "min_share_of_spend_pct"), ("at most", "max_share_of_spend_pct"))
+                  if key in g]
+        if bounds:
+            portfolio.append(f"group {g['group']} ({listed(g['suppliers'], 5)}) gets {' and '.join(bounds)} of the spend")
     if portfolio:
         lines += ["", "Portfolio"] + [f"  {p}" for p in portfolio]
 

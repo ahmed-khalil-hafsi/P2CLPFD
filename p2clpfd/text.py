@@ -6,6 +6,9 @@ from typing import Any, Optional
 
 #: Rules whose limit is a percentage rather than a quantity.
 SHARE_RULES = frozenset({"share_min", "share_max", "max_global_share", "max_route_share", "min_award"})
+#: Rules whose limit is a percentage of the award's spend, and an amount of money.
+SPEND_SHARE_RULES = frozenset({"spend_share_cap", "group_share_min", "group_share_max"})
+MONEY_RULES = frozenset({"spend_cap", "min_total_award"})
 
 
 def money(value: Any) -> str:
@@ -52,7 +55,9 @@ def limit(rule: str, value: Any) -> str:
     """A rule's limit in its own unit."""
     if rule == "max_lead_time":
         return f"{units(value)} days"
-    return percent(value) if rule in SHARE_RULES else units(value)
+    if rule in MONEY_RULES:
+        return money(value)
+    return percent(value) if rule in SHARE_RULES | SPEND_SHARE_RULES else units(value)
 
 
 def share(part: float, whole: float) -> float:
@@ -61,7 +66,7 @@ def share(part: float, whole: float) -> float:
 
 def rule_name(row: dict) -> str:
     """A rule as a buyer would say it: "supplier2's capacity on part1"."""
-    who, part, route = row.get("supplier"), row.get("part"), row.get("route")
+    who, part, route, group = row.get("supplier"), row.get("part"), row.get("route"), row.get("group")
     names = {
         "capacity": f"{who}'s capacity on {part}",
         "global_capacity": f"{who}'s total capacity",
@@ -77,6 +82,12 @@ def rule_name(row: dict) -> str:
         "max_lead_time": f"the lead time limit on {part or 'every part'}",
         "min_award": f"the smallest award allowed on {part}",
         "required_cert": f"the certificates required on {part}",
+        "spend_cap": f"the spend limit on {who}",
+        "spend_share_cap": f"{who}'s maximum share of spend" if who else "every supplier's maximum share of spend",
+        "min_total_award": f"the smallest total award {who} accepts",
+        "group_share_min": f"the minimum share of spend for {group} suppliers",
+        "group_share_max": f"the maximum share of spend for {group} suppliers",
+        "max_total_suppliers": "the maximum number of suppliers in all",
         "min_otif": "the on-time delivery minimum",
     }
     kind = str(row.get("constraint", ""))

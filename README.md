@@ -105,15 +105,20 @@ valve,borex,250,14.20,,,
 | Price | `unit_cost`, `price_breaks` such as `1:4.20; 1000:3.90`, or a row per break with `tier_from` |
 | One-off cost if awarded | `fixed_cost` |
 | Number of suppliers on a part, and the least each gets | `min_suppliers`, `max_suppliers`, `dual_source`, `min_award_pct` |
-| Limits across all parts | `global_capacity`, `global_share_cap` |
-| Rebate on all spend from a volume | `rebate_threshold`, `rebate_pct` |
+| Limits across all parts, in units | `global_capacity`, `global_share_cap` |
+| Limits across all parts, in money | `spend_share_cap`, `spend_cap`, `min_total_award` |
+| Number of suppliers in the whole award | `max_total_suppliers` |
+| Spend for a group, such as local or new suppliers | `group`, `group_share_min`, `group_share_max` |
+| Rebates on all spend, with one or more levels | `volume_rebates` such as `10000:2; 50000:5`, `spend_rebates`, or `rebate_threshold` with `rebate_pct` |
+| Prices that hold only for several parts together | `bundle` |
 | Landed cost | `region`, `fx_rate`, `logistics_cost`, `noncost_adj` |
 | Shipping routes | `route`, `route_capacity`, `route_share_cap` |
 | Who may compete | `otif`, `min_otif`, `lead_time`, `max_lead_time`, `certifications`, `required_certs` |
 | Round splits, such as 60/40 | `share_increment` |
 | Several periods | `period`, `holding_cost` |
 
-Prices can have decimals. Quantities are whole units. Shares are shares of units, not of spend. Common other headings
+Prices can have decimals. Quantities are whole units. Shares are shares of units, unless the column says spend. Spend is landed cost plus one-off charges, before
+rebates. Common other headings
 (`vendor`, `price`, `min_order`) are understood, and the [full list](https://github.com/ahmed-khalil-hafsi/P2CLPFD/blob/main/TECHNICAL.md#columns) says which. A cell that
 cannot be read, a contradiction between rows or half a rule is an error that names the line. A heading it does not know
 is reported by `validate`. Title rows above the table, totals below it, units in headings such as `Price (EUR)` and
@@ -145,17 +150,28 @@ Loading and solving, on one core of a cloud machine. The version before 1.0 was 
 | 10 parts, 30% cap, dual sourcing | over 60 s | 0.01 s |
 | 20 parts, 30% cap, dual sourcing, minimum orders | over 60 s | 0.04 s |
 | 1,000 parts, 25% cap | over 60 s | 0.64 s |
-| 200 parts, 25% cap, dual sourcing, minimum orders, tooling | over 60 s | 8 s, to within 0.0001% |
+| 200 parts, 25% cap, dual sourcing, minimum orders, tooling | over 60 s | 0.5 s |
 
-Every event has 5 suppliers. The number of units does not matter: a million take as long as ten.
+Those events have 5 suppliers. The rules on money and bundles are new, and these events are larger:
+
+| Event | Time |
+|---|---|
+| 300 parts, 12 suppliers, 25% of spend each, minimum orders, tooling | 0.4 s |
+| 300 parts, 12 suppliers, bundles of ten parts | 0.3 s |
+| 300 parts, 12 suppliers, at most 5 of them, minimum orders | 2.7 s, to within 0.0001% |
+| 300 parts, 12 suppliers, two rebate levels each, minimum orders | 20 s, to within 0.2% |
+| 1,000 parts, 20 suppliers, 20% of spend each, dual sourcing, minimum orders | 2.2 s |
+
+The number of units does not matter: a million take as long as ten.
 
 **Right** is checked three ways. The tests solve hundreds of random small events by trying every possible award and
 compare. [`benchmarks/benchmark.py`](https://github.com/ahmed-khalil-hafsi/P2CLPFD/blob/main/benchmarks/benchmark.py) compares larger ones with HiGHS, an established
 optimizer. And every award is checked against your rules again before you see it.
 
-**Where it stops.** A cap across hundreds of parts combined with minimum orders and tooling charges can take longer than
-the time limit (60 seconds, `--time-limit`) to prove. You then get the best award found and the most that could still be
-saved, and it is never called optimal. Capping a supplier's share of spend, rather than of units, is not supported.
+**Where it stops.** Hundreds of parts where many suppliers offer rebates in levels can take longer than the time limit
+(60 seconds, `--time-limit`) to prove. You then get the best award found and the most that could still be saved, and it is
+never called optimal. Limits on spend that leave almost no room, such as 30% at least and 30% at most, can run out of
+time without an answer. Discounts that depend on winning a different part, other than through a bundle, are not supported.
 
 ## In a company
 
@@ -172,7 +188,7 @@ the limits, and what has not been done, such as an outside audit.
 
 ## When to use something else
 
-- **You need suppliers to log in and bid**, or bundles and conditional discounts. That is a sourcing suite, such as
+- **You need suppliers to log in and bid**, or an auction. That is a sourcing suite, such as
   Keelvar, Coupa or Jaggaer. P2CLPFD starts when the quotes are in.
 - **Your problem is not an award**, but routing or scheduling. Use a general solver such as OR-Tools or HiGHS.
 - **You have two suppliers and one price rule.** A spreadsheet is fine.

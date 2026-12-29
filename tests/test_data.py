@@ -7,6 +7,8 @@ import unittest
 import zipfile
 
 from p2clpfd import DataError, Solver, SolveTimeout
+from p2clpfd.report import award_csv
+from p2clpfd.text import fix
 from tests.helpers import MCU_EVENT, SAMPLE, TINY, write
 
 HEAD = "part,supplier,demand,unit_cost"
@@ -209,6 +211,77 @@ class TestReading(SolverCase):
             self.assertEqual(self.solver.data_warnings(), [])  # someone has read it
             with self.assertRaises(DataError):
                 self.solver.load(path, sheet="Nope")
+
+
+#: Rebates in two levels, limits on money, groups and a bundle.
+MONEY = """\
+part,supplier,demand,unit_cost,fixed_cost,spend_rebates,spend_share_cap,spend_cap,min_total_award,group,group_share_min,bundle,max_total_suppliers
+valve,acme,1000,10,,20000:2; 40000:5,60,,,global,,,3
+valve,borex,1000,10.5,,,,,,local,30,,
+valve,corp,1000,9.8,500,,,15000,8000,global,,,
+pump,acme,500,40,,,,,,,,,
+pump,borex,500,41,,,,,,,,,
+pump,corp,500,42,,,,,,,,,
+seal,acme,4000,2,,,,,,,,,
+seal,borex,4000,2.1,,,,,,,,,
+seal,corp,4000,1.95,,,,,,,,,
+valve,borex,1000,9.6,,,,,,,,both,
+seal,borex,4000,1.95,,,,,,,,both,
+"""
+
+
+class TestMoneyRules(SolverCase):
+    def setUp(self):
+        super().setUp()
+        self.solver.load_text(MONEY)
+
+    def test_the_award_names_its_bundle_and_its_rebate(self):
+        award = self.solver.solve()
+        self.assertEqual((award["tco"], award["optimal"]), (37_000, True))
+        won = {(a["part"], s["supplier"], s.get("bundle")) for a in award["allocations"] for s in a["suppliers"]}
+        self.assertEqual(won, {("pump", "acme", None), ("seal", "borex", "both"), ("valve", "borex", "both")})
+        rebate = award["rebates"][0]
+        self.assertEqual((rebate["supplier"], rebate["basis"], rebate["threshold"], rebate["pct"], rebate["saving"]),
+                         ("acme", "spend", 20_000, 2, 400))
+        self.assertIn(",bundle\n", award_csv(award))
+
+    def test_what_ifs_on_the_new_rules(self):
+        for change, tco in (
+            ("supplier=borex bundle=both exclude", None),
+            ("supplier=borex bundle=both unit_cost=-10%", 35_260),
+            ("supplier=acme spend_rebates=none", 37_400),
+            ("supplier=acme spend_rebates='20000:10'", 35_400),
+        ):
+            with self.subTest(change=change):
+                award = self.solver.solve(changes=change)
+                self.assertEqual(self.solver.solve()["tco"], 37_000)
+                if tco is not None:
+                    self.assertEqual(award["tco"], tco)
+                else:
+                    self.assertGreater(award["tco"], 37_000)
+
+    def test_a_group_and_its_share(self):
+        self.assertGreater(self.solver.solve(changes={"group": "local", "group_share_min": 70})["tco"], 37_000)
+        with self.assertRaisesRegex(DataError, "no supplier is in a group"):
+            self.solver.solve(changes={"group": "loca", "group_share_min": 70})
+
+    def test_mistakes(self):
+        for text, said in (
+            (MONEY.replace("borex,1000,9.6", "borex,1000,"), "bundle"),
+            (MONEY.replace("20000:2; 40000:5", "20000"), "spend_rebates"),
+            (MONEY.replace("pump,acme,500,40,,,,,,", "pump,acme,500,40,,,50,,,"), "spend_share_cap"),
+        ):
+            with self.subTest(said=said), self.assertRaisesRegex(DataError, said):
+                self.solver.load_text(text)
+
+    def test_the_way_out_of_a_spend_limit_is_named(self):
+        self.solver.correct([{"group": "local", "group_share_min": None}, {"supplier": "borex", "exclude": True},
+                             {"spend_share_cap": None}, {"supplier": "acme", "spend_cap": 20_000}])
+        found = self.solver.diagnose()
+        self.assertEqual(found["status"], "portfolio_blocked")
+        self.assertIn("spend_cap", {f["constraint"] for f in found["fixes"]})
+        for one in found["fixes"]:
+            self.assertNotIn("_", fix(one))
 
 
 class TestChanges(SolverCase):

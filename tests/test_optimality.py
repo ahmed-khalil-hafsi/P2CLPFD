@@ -21,7 +21,15 @@ COLUMN = {
     "min_suppliers": "min_suppliers", "max_suppliers": "max_suppliers",
     "global_capacity": "global_capacity", "max_global_share": "global_share_cap",
     "min_award": "min_award_pct", "max_lead_time": "max_lead_time",
+    "spend_cap": "spend_cap", "spend_share_cap": "spend_share_cap", "min_total_award": "min_total_award",
+    "group_share_min": "group_share_min", "group_share_max": "group_share_max",
+    "max_total_suppliers": "max_total_suppliers",
 }
+
+
+def who_of(rule: dict) -> dict:
+    """Whom a rule in an answer applies to, as a change names them."""
+    return {k: rule[k] for k in ("supplier", "part", "group") if rule.get(k)}
 
 
 def random_event(rng: random.Random) -> list[dict]:
@@ -38,7 +46,26 @@ def random_event(rng: random.Random) -> list[dict]:
             extra.update(rebate_threshold=rng.randint(2, 9), rebate_pct=rng.choice([5, 10, 20]))
         if rng.random() < 0.2:
             extra["noncost_adj"] = rng.choice([-1, 0.5, 2])
+        if rng.random() < 0.12:
+            extra["spend_share_cap"] = rng.choice([35, 45, 60, 75])
+        if rng.random() < 0.08:
+            extra["spend_cap"] = rng.randint(20, 90)
+        if rng.random() < 0.12:
+            extra["min_total_award"] = rng.randint(15, 70)
+        if "rebate_pct" not in extra and rng.random() < 0.2:
+            low = rng.choice([2, 5, 10])
+            first = rng.randint(15, 50)
+            extra["spend_rebates"] = f"{first}:{low}; {first + rng.randint(5, 40)}:{low + rng.choice([3, 10])}"
+        elif "rebate_pct" not in extra and rng.random() < 0.1:
+            extra["volume_rebates"] = "3:5; 6:15"
         everywhere[s] = extra
+    if rng.random() < 0.2:
+        rule = rng.choice([{"group_share_min": rng.choice([20, 40])}, {"group_share_max": rng.choice([30, 55])}])
+        for s in rng.sample(suppliers, rng.randint(1, len(suppliers) - 1)):
+            everywhere[s].update(group="g", **rule)
+    if rng.random() < 0.12:
+        for s in suppliers:
+            everywhere[s]["max_total_suppliers"] = rng.randint(1, 2) if s == "A" else everywhere["A"]["max_total_suppliers"]
     rows = []
     for part in ["p", "q"][: rng.randint(1, 2)]:
         demand = rng.randint(3, 7)
@@ -69,6 +96,29 @@ def random_event(rng: random.Random) -> list[dict]:
     return rows
 
 
+def with_bundles(rng: random.Random, rows: list[dict]) -> list[dict]:
+    """The same event, with some suppliers also quoting a price for parts together."""
+    parts = list(dict.fromkeys(r["part"] for r in rows))
+    out = list(rows)
+    for s in dict.fromkeys(r["supplier"] for r in rows):
+        for name in ["x", "y"][: rng.choice([0, 1, 1, 2])]:
+            for part in parts if rng.random() < 0.8 else parts[:1]:
+                old = next(r for r in rows if r["part"] == part and r["supplier"] == s)
+                price = Fraction(str(old.get("unit_cost") or old["price_breaks"].split(":")[1].split(";")[0]))
+                row = {k: v for k, v in old.items() if k not in ("unit_cost", "price_breaks", "moq", "fixed_cost")}
+                row.update(bundle=name, unit_cost=float(price - rng.randint(-2, 10) / Fraction(4)))
+                if rng.random() < 0.6:
+                    row["moq"] = rng.randint(1, 4)
+                if rng.random() < 0.2:
+                    row["fixed_cost"] = rng.randint(1, 9)
+                out.append(row)
+    for s in {r["supplier"] for r in out if "bundle" in r}:
+        if rng.random() < 0.3:  # nothing but bundles from this one
+            out = [r for r in out if r["supplier"] != s or "bundle" in r]
+    order = {p: i for i, p in enumerate(parts)}
+    return sorted(out, key=lambda r: order[r["part"]])
+
+
 def cost_of(row: dict, qty: int) -> Fraction:
     """What one award costs, one-off charge included."""
     if qty == 0:
@@ -83,16 +133,24 @@ def cost_of(row: dict, qty: int) -> Fraction:
 
 def legal(row: dict, qty: int) -> bool:
     demand = row["demand"]
-    if qty * 100 < row.get("share_min", 0) * demand:
-        return False
     if qty == 0:
         return True
     return (
-        qty >= row.get("moq", 1)
+        qty >= row.get("moq", demand if "bundle" in row else 1)
         and qty * 100 >= row.get("min_award_pct", 0) * demand
         and qty <= row.get("capacity", demand)
         and qty * 100 <= row.get("share_max", 100) * demand
     )
+
+
+def promised(rows: list[dict], split: tuple[int, ...]) -> bool:
+    """One quote per supplier at most, and every minimum share kept."""
+    got: dict[str, int] = {}
+    for r, q in zip(rows, split):
+        if q and got.get(r["supplier"]):
+            return False
+        got[r["supplier"]] = got.get(r["supplier"], 0) + q
+    return all(got[r["supplier"]] * 100 >= r.get("share_min", 0) * r["demand"] for r in rows)
 
 
 def on_grid(qty: int, demand: int, step: int) -> bool:
@@ -109,6 +167,7 @@ def legal_splits(rows: list[dict], step: int = 0) -> list[tuple[int, ...]]:
         used = sum(1 for q in split if q)
         if (
             sum(split) == demand
+            and promised(rows, split)
             and rows[0].get("min_suppliers", 1) <= used <= rows[0].get("max_suppliers", len(rows))
             and all(legal(r, q) for r, q in zip(rows, split))
             and (not step or all(on_grid(q, demand, step) for q in split))
@@ -117,25 +176,54 @@ def legal_splits(rows: list[dict], step: int = 0) -> list[tuple[int, ...]]:
     return out
 
 
+def rebate(rule: dict, units: int, spend: Fraction) -> int:
+    """% off a supplier's bill at this total."""
+    levels = []
+    if units >= rule.get("rebate_threshold", units + 1):
+        levels.append(rule["rebate_pct"])
+    for column, reached in (("volume_rebates", units), ("spend_rebates", spend)):
+        for level in filter(None, rule.get(column, "").split(";")):
+            at, pct = level.split(":")
+            if reached >= int(at):
+                levels.append(int(pct))
+    return max(levels, default=0)
+
+
 def total_cost(rows: list[dict], award: list[int]):
     """What an award costs, or None when it breaks a rule across parts."""
     volume = sum({r["part"]: r["demand"] for r in rows}.values())
-    total = Fraction(0)
+    spends, total, group = {}, Fraction(0), Fraction(0)
+    for row, q in zip(rows, award):
+        if q and "bundle" in row:
+            name = (row["supplier"], row["bundle"])
+            if any(not x for r, x in zip(rows, award) if (r["supplier"], r.get("bundle")) == name):
+                return None
     for supplier in {r["supplier"] for r in rows}:
         mine = [(r, q) for r, q in zip(rows, award) if r["supplier"] == supplier]
         rule, units = mine[0][0], sum(q for _, q in mine)
         if units > rule.get("global_capacity", units) or units * 100 > rule.get("global_share_cap", 100) * volume:
             return None
         spend = sum(cost_of(r, q) for r, q in mine)
-        if units >= rule.get("rebate_threshold", units + 1):
-            spend *= Fraction(100 - rule["rebate_pct"], 100)
-        total += spend
+        if units and spend < rule.get("min_total_award", 0) or spend > rule.get("spend_cap", spend):
+            return None
+        spends[supplier] = spend
+        group += spend if "group" in rule else 0
+        total += spend * (100 - rebate(rule, units, spend)) / 100
+    paid = sum(spends.values())
+    for rule in {r["supplier"]: r for r in rows}.values():
+        if spends[rule["supplier"]] * 100 > rule.get("spend_share_cap", 100) * paid:
+            return None
+        if not rule.get("group_share_min", 0) * paid <= group * 100 <= rule.get("group_share_max", 100) * paid and "group" in rule:
+            return None
+        if sum(1 for r in spends if any(q for x, q in zip(rows, award) if x["supplier"] == r)) > rule.get(
+                "max_total_suppliers", len(spends)):
+            return None
     return total
 
 
 def brute_force(rows: list[dict], step: int = 0):
     parts = list(dict.fromkeys(r["part"] for r in rows))
-    options = [legal_splits([r for r in rows if r["part"] == p], step) for p in parts]
+    options = [legal_splits([r for r in rows if r["part"] == p], step) for p in parts]  # rows are in part order
     costs = (total_cost(rows, [q for split in combo for q in split]) for combo in itertools.product(*options))
     return min((c for c in costs if c is not None), default=None)
 
@@ -170,6 +258,44 @@ class TestAgainstBruteForce(unittest.TestCase):
         self.assertGreater(feasible, CASES // 2)
         self.assertLess(feasible, CASES)
 
+    def test_bundles_are_won_whole_or_not_at_all(self):
+        feasible = used = 0
+        for seed in range(CASES):
+            rng = random.Random(seed)
+            rows = with_bundles(rng, random_event(rng))
+            with self.subTest(seed=seed, rows=rows):
+                self.solver.load_rows(rows)
+                best, answer = brute_force(rows), self.solver.solve()
+                if best is None:
+                    self.assertIsNone(answer)
+                    continue
+                feasible += 1
+                self.assertIsNotNone(answer)
+                self.assertTrue(answer["optimal"])
+                self.assertAlmostEqual(answer["tco"], float(best), places=6)
+                got = {(a["part"], s["supplier"], s.get("bundle")): s["qty"]
+                       for a in answer["allocations"] for s in a["suppliers"]}
+                award = [got.get((r["part"], r["supplier"], r.get("bundle")), 0) for r in rows]
+                self.assertEqual(total_cost(rows, award), best)
+                used += any(s.get("bundle") for a in answer["allocations"] for s in a["suppliers"])
+        self.assertGreater(feasible, CASES // 3)
+        self.assertGreater(used, CASES // 10)
+
+    def test_a_plan_of_one_period_is_the_award(self):
+        """Rules across parts hold over time too. With one period the two must agree."""
+        left_out = {"share_min", "share_max", "min_award_pct", "min_suppliers", "max_suppliers", "dual_source", "fixed_cost"}
+        feasible = 0
+        for seed in range(CASES // 3):
+            rows = [{k: v for k, v in r.items() if k not in left_out} for r in random_event(random.Random(seed))]
+            with self.subTest(seed=seed, rows=rows):
+                self.solver.load_rows(rows)
+                award = self.solver.solve()
+                self.solver.load_rows([{**r, "period": 1} for r in rows])
+                plan = self.solver.solve_multiperiod()
+                self.assertEqual(award and award["tco"], plan and plan["tco"])
+                feasible += award is not None
+        self.assertGreater(feasible, CASES // 6)
+
     def test_round_steps_find_the_best_award_on_the_grid(self):
         solver = Solver()
         self.addCleanup(solver.close)
@@ -189,8 +315,7 @@ class TestAgainstBruteForce(unittest.TestCase):
         for seed in range(CASES // 2):
             self.solver.load_rows(random_event(random.Random(seed)))
             for lever in self.solver.sensitivity(1).get("negotiation_levers", []):
-                who = {k: lever[k] for k in ("supplier", "part") if lever.get(k)}
-                change = {**who, COLUMN[lever["constraint"]]: lever["relaxed_limit"]}
+                change = {**who_of(lever), COLUMN[lever["constraint"]]: lever["relaxed_limit"]}
                 with self.subTest(seed=seed, lever=lever):
                     self.assertAlmostEqual(self.solver.solve(changes=change)["tco"], lever["new_tco"], places=6)
                     checked += 1
@@ -223,8 +348,7 @@ class TestAgainstBruteForce(unittest.TestCase):
             for fix in groups[0].get("fixes", []):
                 if fix["constraint"] not in COLUMN:
                     continue
-                who = {k: fix[k] for k in ("supplier", "part") if fix.get(k)}
-                change = {**who, COLUMN[fix["constraint"]]: fix["enough"]}
+                change = {**who_of(fix), COLUMN[fix["constraint"]]: fix["enough"]}
                 fixed = self.solver.solve(changes=[change])
                 if report["status"] == "parts_blocked" and fixed is None:
                     continue  # enough for the part, but the rules across parts still object
@@ -288,7 +412,7 @@ class TestAgainstBruteForce(unittest.TestCase):
 
     def test_a_winning_quote_is_exactly_where_winning_starts(self):
         checked = 0
-        for seed in range(CASES // 4):
+        for seed in range(CASES // 2):
             rows = random_event(random.Random(seed))
             self.solver.load_rows(rows)
             for t in self.solver.targets().get("targets", []):

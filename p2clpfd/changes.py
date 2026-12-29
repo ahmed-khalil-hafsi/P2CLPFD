@@ -9,6 +9,8 @@ A change names who it applies to and sets columns, exactly as a row would:
     {"supplier": "TI", "exclude": true}
 
     {"supplier": "TI Inc", "rename": "TI"}
+    {"supplier": "TI", "bundle": "all valves", "unit_cost": "-3%"}
+    {"group": "local", "group_share_min": 30}
     {"where": {"Description": "Valve body"}, "min_suppliers": 2}
 
 ``part`` can be a list, and ``where`` picks the parts whose row says so in
@@ -31,7 +33,7 @@ from fractions import Fraction
 from typing import Any, Optional, Union
 
 from .errors import DataError
-from .model import COLUMNS, Event, canonical, closest, parse
+from .model import BUNDLED, COLUMNS, REBATES, Event, canonical, closest, parse
 from .safety import clean_name
 
 _RELATIVE = re.compile(r"[+-]\s*\d+(\.\d+)?\s*%")
@@ -63,6 +65,7 @@ def apply(event: Event, changes: Any) -> Event:
                 _apply_to_group(result, one)
             else:
                 _apply_one(result, one)
+    result.check()
     return result
 
 
@@ -151,6 +154,9 @@ def _apply_one(event: Event, change: dict) -> None:
             raise DataError(f"{name!r} in {change!r} is not a column that can be changed.{closest(name, COLUMNS)}")
         fields[column] = value
     supplier, part = (_known(event, w, fields.pop(w, None), fields) for w in _WHO)
+    if "bundle" in fields:
+        _apply_to_bundle(event, str(fields.pop("bundle")), fields, supplier, part, exclude)
+        return
     if exclude:
         if supplier is None and part is None:
             raise DataError("exclude needs a supplier or a part")
@@ -159,9 +165,71 @@ def _apply_one(event: Event, change: dict) -> None:
         return
     if not fields:
         raise DataError(f"{change!r} does not say what to change. Example: {_EXAMPLE}")
+    if "group" in fields and supplier is None:
+        _change_group(event, str(fields.pop("group")), fields)
+        return
     # A supplier's region has to be known before the region's rates.
-    for column in sorted(fields, key=lambda c: COLUMNS[c].scope in ("region", "route")):
+    for column in sorted(fields, key=lambda c: COLUMNS[c].scope in ("region", "route", "group")):
         _set(event, column, fields[column], supplier, part)
+
+
+def _change_group(event: Event, group: str, fields: dict) -> None:
+    groups = sorted({v for k, v in event.facts.items() if k[0] == "supplier_group"})
+    if group not in groups:
+        raise DataError(f"no supplier is in a group called {group!r}.{closest(group, groups)}")
+    member = next(k[1] for k, v in event.facts.items() if k[0] == "supplier_group" and v == group)
+    if not fields or any(COLUMNS[c].scope != "group" for c in fields):
+        raise DataError(f"a change to group {group} sets group_share_min or group_share_max. Name a supplier to move them "
+                        f"into it")
+    for column, value in fields.items():
+        _set(event, column, value, member, None)
+
+
+def _apply_to_bundle(event: Event, bundle: str, fields: dict, supplier: Optional[str], part: Optional[str],
+                     exclude: bool) -> None:
+    """Change, add or drop the prices a supplier gives for a bundle."""
+    if supplier is None:
+        raise DataError(f"bundle {bundle} needs a supplier: the same name from another supplier is another bundle")
+    held = [p for _, b, p in event.bundles(supplier, part) if b == bundle]
+    if exclude:
+        if not held:
+            raise DataError(f"{supplier} has no bundle called {bundle!r}, so excluding it changes nothing")
+        for key in [k for k in event.facts if k[0] in BUNDLED.values() and k[1:3] == (supplier, bundle)]:
+            del event.facts[key]
+        return
+    wrong = [c for c in fields if c not in BUNDLED]
+    if wrong or not fields:
+        raise DataError(f"a bundle has {', '.join(BUNDLED)}{f', and {wrong[0]} is not one of them' if wrong else ''}")
+    if not held:
+        if part is None or "unit_cost" not in fields:
+            names = [b for _, b, _ in event.bundles(supplier)]
+            raise DataError(f"{supplier} has no bundle called {bundle!r}{f' with {part}' if part else ''}."
+                            f"{closest(bundle, names)}")
+        held = [part]
+    for one in held:
+        for column, value in fields.items():
+            key = (BUNDLED[column], supplier, bundle, one)
+            new = _moved_from(event.facts.get(key), column, value) if _is_relative(value) else _value(
+                event, column, value, supplier, one)
+            if new is None and column == "unit_cost":
+                raise DataError(f"the price of bundle {bundle} cannot be lifted. Exclude the bundle instead")
+            if new is None:
+                event.facts.pop(key, None)
+            else:
+                event.facts[key] = new
+
+
+def _is_relative(value: Any) -> bool:
+    return isinstance(value, str) and bool(_RELATIVE.fullmatch(value.strip()))
+
+
+def _moved_from(now: Optional[Fraction], column: str, value: str) -> Fraction:
+    if now is None:
+        raise DataError(f"there is no {column} to move by {value}")
+    new = now * (100 + Fraction(value.replace(" ", "").rstrip("%"))) / 100
+    if new < 0:
+        raise DataError(f"{column} cannot fall by more than 100%")
+    return Fraction(round(new)) if COLUMNS[column].kind == "units" else new
 
 
 def _rename(event: Event, change: dict) -> None:
@@ -197,14 +265,25 @@ def _known(event: Event, what: str, name: Any, fields: dict) -> Optional[str]:
 
 
 def _set(event: Event, column: str, value: Any, supplier: Optional[str], part: Optional[str]) -> None:
+    if column == "unit_cost" and _is_relative(value):
+        # A price that moves by a percentage moves in the supplier's bundles too.
+        in_bundles = event.bundles(supplier, part)
+        for who_s, bundle, who_p in in_bundles:
+            key = ("bundle_cost", who_s, bundle, who_p)
+            event.facts[key] = _moved_from(event.facts[key], column, value)
+        only = {(s, p) for s, _, p in in_bundles} - {(k[1], k[2]) for k in event.facts if k[0] in ("cost", "tier")}
+    else:
+        only = set()
     for who_s, who_p in _targets(event, column, supplier, part):
+        if (who_s, who_p) in only:
+            continue
         new = _value(event, column, value, who_s, who_p)
         if column == "share_increment" and new is not None and (new <= 0 or (100 / new).denominator != 1):
             raise DataError(f"share_increment must divide 100, and {float(new):g} does not")
         if column == "dual_source" and new is False and event.facts.get(("min_suppliers", who_p)) == 2:
             event.put("min_suppliers", None, None, who_p)  # the same rule, written the other way
         # Moving a tiered price moves every break.
-        event.put("price_breaks" if isinstance(new, dict) else column, new, who_s, who_p)
+        event.put("price_breaks" if column == "unit_cost" and isinstance(new, dict) else column, new, who_s, who_p)
 
 
 def _targets(event: Event, column: str, supplier: Optional[str], part: Optional[str]) -> list[tuple]:
@@ -221,17 +300,19 @@ def _targets(event: Event, column: str, supplier: Optional[str], part: Optional[
             raise DataError(f"{column} is a rule on a part, not on a supplier. Leave the supplier out")
         parts = [part] if part else sorted({p for _, p in event.quotes()})
         return [(None, p) for p in parts]
-    if scope in ("supplier", "region", "route"):
+    if scope in ("supplier", "region", "route", "group"):
         if part:
             raise DataError(f"{column} applies to a supplier across all parts. Leave the part out")
         if not supplier:
-            if scope != "supplier" or column in ("region", "route"):
+            if scope != "supplier" or column in ("region", "route", "group"):
                 raise DataError(f"{column} needs a supplier")
             return [(s, None) for s in event.suppliers if event.quotes(s)]
         if scope == "region" and ("region", supplier) not in event.facts:
             event.facts[("region", supplier)] = supplier
         if scope == "route" and ("supplier_route", supplier) not in event.facts:
             raise DataError(f"{supplier} is not on a route, so {column} has nothing to apply to")
+        if scope == "group" and ("supplier_group", supplier) not in event.facts:
+            raise DataError(f"{supplier} is not in a group, so {column} has nothing to apply to")
         return [(supplier, None)]
     return [(None, None)]
 
@@ -252,7 +333,7 @@ def _value(event: Event, column: str, value: Any, supplier: Optional[str], part:
 
 def _moved(event: Event, column: str, pct: Fraction, supplier: Optional[str], part: Optional[str]) -> Any:
     kind = COLUMNS[column].kind
-    if column == "rebate_threshold" or column == "rebate_pct":
+    if column in ("rebate_threshold", "rebate_pct", *REBATES):
         raise DataError(f"give {column} a plain value, not a relative one")
     if column == "unit_cost":
         breaks = {k[3]: v for k, v in event.facts.items() if k[:3] == ("tier", supplier, part)}

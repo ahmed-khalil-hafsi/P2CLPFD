@@ -16,7 +16,7 @@ from p2clpfd.audit import check, read_record, verify
 from p2clpfd.errors import DataError
 
 from .helpers import ADVANCED, SAMPLE, cli, cli_json, write
-from .test_optimality import random_event
+from .test_optimality import random_event, with_bundles
 
 GATED = """\
 part,supplier,demand,unit_cost,region,fx_rate,logistics_cost,otif,min_otif,certifications,required_certs,lead_time,max_lead_time,route,route_capacity,route_share_cap
@@ -37,7 +37,8 @@ class TestCheck(unittest.TestCase):
         solved = 0
         with Solver() as solver:
             for _ in range(300):
-                solver.load_rows(random_event(rng))
+                rows = random_event(rng)
+                solver.load_rows(with_bundles(rng, rows) if rng.random() < 0.4 else rows)
                 step = rng.choice([None, None, 25])
                 solver.set_award_grid(step)
                 award = solver.solve()
@@ -47,7 +48,7 @@ class TestCheck(unittest.TestCase):
                 found = check(solver.event, award, solver.award_grid)
                 self.assertEqual(found["problems"], [])
                 self.assertEqual(found["not_checked"], [])
-        self.assertGreater(solved, 150)
+        self.assertGreater(solved, 120)
 
     def test_moving_one_unit_is_noticed(self):
         rng = random.Random(12)
@@ -64,6 +65,37 @@ class TestCheck(unittest.TestCase):
                 cheaper = {**award, "tco": award["tco"] - 1}
                 self.assertTrue(check(solver.event, cheaper)["problems"])
                 tried += 1
+
+    def test_rules_on_spend_and_bundles(self):
+        """Each rule is added to an award that was made without it."""
+        cheap = "part,supplier,demand,unit_cost,group,bundle\np,a,100,10,local,\np,b,100,12,far,\nq,a,100,10,local,\nq,b,100,12,far,\n"
+        with Solver() as solver:
+            solver.load_text(cheap)
+            award = solver.solve()
+            self.assertEqual(award["tco"], 2000)
+            for change, words in [
+                ({"supplier": "a", "spend_cap": 1500}, "above the limit of 1,500"),
+                ({"supplier": "a", "spend_share_cap": 60}, "more than 60% of the spend"),
+                ({"supplier": "a", "min_total_award": 2500}, "below the 2,500"),
+                ({"group": "local", "group_share_max": 50}, "Group local has more than 50%"),
+                ({"group": "far", "group_share_min": 10}, "Group far has less than 10%"),
+                ({"supplier": "a", "spend_rebates": "1000:5"}, "adds up to 1,900"),
+            ]:
+                solver.load_text(cheap)
+                solver.correct(change)
+                self.assertIn(words, " ".join(check(solver.event, award)["problems"]))
+            solver.load_text(cheap)
+            solver.correct({"max_total_suppliers": 1})
+            split = copy.deepcopy(award)
+            split["allocations"][1]["suppliers"][0].update(supplier="b", unit_cost=12, subtotal=1200)
+            self.assertIn("2 suppliers are used", " ".join(check(solver.event, split)["problems"]))
+
+            solver.load_text(cheap + "p,b,100,9,far,both\nq,b,100,9,far,both\n")
+            award = solver.solve()
+            self.assertEqual((award["tco"], check(solver.event, award)["problems"]), (1800, []))
+            del award["allocations"][1]["suppliers"][0]["bundle"]
+            award["allocations"][1]["suppliers"][0].update(unit_cost=12, subtotal=1200)
+            self.assertIn("bundle both without winning q", " ".join(check(solver.event, award)["problems"]))
 
     def test_qualification_regions_and_routes(self):
         with Solver() as solver:

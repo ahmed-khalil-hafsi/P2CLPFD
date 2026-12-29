@@ -38,17 +38,37 @@ on all of them, but two different values are an error.
 | certifications | the supplier, everywhere | Certificates the supplier holds, separated by semicolons. | certs |
 | rebate_threshold | the supplier, everywhere | Total units that earn the rebate. |  |
 | rebate_pct | the supplier, everywhere | % off the supplier's whole spend once the threshold is reached. |  |
+| volume_rebates | the supplier, everywhere | Rebates with several levels, by total units: 10000:2; 50000:5 is 2% off the whole bill from 10,000 units and 5% from 50,000. | volume_discounts |
+| spend_rebates | the supplier, everywhere | The same by total spend before rebates: 100000:2; 250000:4. | spend_discounts |
+| spend_share_cap | the supplier, everywhere | Most % of the award's own spend this supplier may win. Spend is landed cost plus one-off charges, before rebates. | max_spend_share |
+| spend_cap | the supplier, everywhere | Most this supplier may be paid in all, before rebates. | max_spend |
+| min_total_award | the supplier, everywhere | The supplier gets nothing or at least this much spend in all. | min_total_spend |
+| group | the supplier, everywhere | A group the supplier belongs to, such as local, diverse or incumbent. | supplier_group |
+| group_share_min | the group the supplier is in | Least % of the award's spend that goes to the supplier's group. |  |
+| group_share_max | the group the supplier is in | Most % of the award's spend that goes to the supplier's group. |  |
 | region | the supplier, everywhere | Region the supplier ships from. |  |
 | fx_rate | the supplier's region | Price multiplier for the region, %. 105 adds 5%. |  |
 | logistics_cost | the supplier's region | Freight and duty per unit from the region. | freight |
 | route | the supplier, everywhere | Shipping corridor the supplier depends on. |  |
 | route_capacity | the supplier's route | Most units the corridor can carry. |  |
 | route_share_cap | the supplier's route | Most % of all volume allowed through the corridor. |  |
+| bundle | the supplier's bundle | Names a package. This row's price holds only if the supplier wins every part they quote under this name: all of its demand, or at least the row's moq. Their other rows still stand on their own. | package, bundle_id, bundle_name |
+| max_total_suppliers | everyone | Most suppliers in the whole award. | max_suppliers_total |
 | min_otif | everyone | Suppliers below this on-time record are out, everywhere. |  |
 | period | the row | Period number. Demand and capacity on the row then apply to that period. |  |
 
 Landed unit cost is `unit_cost x fx_rate + logistics_cost + noncost_adj`. The total is landed cost plus one-off charges,
-less rebates. A rebate applies to the supplier's whole bill, one-off charges included.
+less rebates. A rebate applies to the supplier's whole bill, one-off charges included. Of several levels, the best one
+reached counts, for the whole bill.
+
+**Spend** in a rule or a rebate level is what the award table shows: landed cost plus one-off charges, before rebates. A
+share of spend is a share of the final award's own spend, so the limit moves with the total.
+
+**A bundle** is a set of rows from one supplier with the same name under `bundle`. Its prices hold only if the supplier
+wins every part in it: all of the demand, or at least the row's `moq`. On each part a supplier wins either their own quote
+or one bundle, never both. A row's `fixed_cost` counts for that bundle only. Rules on the supplier or the part, such as
+capacity, apply to a bundle too. A supplier can have rows with a bundle and rows without, and the same bundle name from
+two suppliers means two bundles.
 
 A share minimum rounds up to a whole unit and a share maximum rounds down. An award step that does not divide the demand
 allows either whole unit next to it.
@@ -96,6 +116,8 @@ supplier, or the supplier to change a rule of the part.
 | `{"supplier": "TI", "global_share_cap": null}` | `supplier=TI global_share_cap=none` | Lift a rule |
 | `{"supplier": "TI", "exclude": true}` | `supplier=TI exclude` | Leave a supplier out |
 | `{"supplier": "TI Inc", "rename": "TI"}` | `supplier='TI Inc' rename=TI` | Join two spellings of one supplier |
+| `{"group": "local", "group_share_min": 30}` | `group=local group_share_min=30` | Set a rule on a group |
+| `{"supplier": "TI", "bundle": "valves", "unit_cost": "-3%"}` | `supplier=TI bundle=valves unit_cost=-3%` | Change, or `exclude`, a bundle |
 | `{"global_share_cap": 40}` | `global_share_cap=40` | Set a supplier's rule for all of them |
 | `{"where": {"Description": "Shaft"}, "min_suppliers": 2}` | as JSON | Every part whose row says so in another column. `part` can be a list |
 | `{"part": "ABC", "supplier": "New", "unit_cost": 4}` | `part=ABC supplier=New unit_cost=4` | Add a quote |
@@ -131,6 +153,8 @@ engine.py                         one swipl process, JSON lines over a pipe
 pl/server.pl  pl/ops.pl           the questions: solve, why, targets, levers, diagnose
 pl/model.pl                       what each rule means; every award is checked again here
 pl/alloc.pl                       the optimizer: integers in, integers out
+pl/block.pl  pl/lp.pl  pl/mend.pl   one part; the linear program; from its answers to an award
+pl/terms.pl                       a bound that sees rebates and supplier limits
 ```
 
 Prolog runs as a separate process and not through a compiled bridge. Installing therefore compiles nothing, any
@@ -156,8 +180,16 @@ is then a proven lower bound for any price. A small linear program over the answ
 (column generation). A repair step turns the answers into a legal award, and branching closes what gap is left, with
 interval reasoning at each node to rule out options early.
 
-**Rebates.** The search first assumes a rebate without requiring its volume, which can only be too cheap and so is a
-valid bound. If the answer reaches the volume, it is right. If not, it splits into "reach it" and "pay full price".
+**Shares of spend.** These rules charge for each coin of spend instead of each unit, in the same way. A charge on the
+total appears on both sides, since the limit moves with the award.
+
+**Rebates and limits on the number of suppliers.** The search first assumes the best level still open for each supplier
+and any number of them, which can only be too cheap and so is a valid bound. If the answer earns its terms, it is right.
+If not, `terms.pl` counts every quote twice, once in its part and once in its supplier's whole award, and moves cost
+between the two until they agree. That bound sees what a rebate level asks for. It rules out most levels at once, and the
+search splits on the rest. Good awards come from moving one supplier at a time to another level.
+
+**Bundles.** The parts that share bundles are solved together, branching on whether each bundle is taken.
 
 **Questions about an award.** A winning quote is found by asking what discount makes the cheapest award that uses the
 supplier break even, and repeating at that discount until nothing cheaper appears. A rule's cost comes from loosening it

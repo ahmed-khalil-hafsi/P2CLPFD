@@ -337,52 +337,134 @@ forced(S, P, Want, Cost, Base, DL, Res) :-
 
 %! win_price(+S, +P, +Cost, +Award, +Free, +DL, -Dict) is det.
 %
-%  The landed price at which this supplier starts to win volume. Each award
-%  that uses them needs a discount of (its cost - Cost) per discounted unit;
-%  re-solving at that discount finds an award needing less, until none does.
+%  The landed price at which this supplier starts to win volume. `exact` is
+%  false if time ran out: they win at that price, but a higher one may do.
+%  When not even that is known, all there is to say is `undecided`.
 %
 %  When the rules across parts cost nothing (Free), the part can be priced
 %  alone, which is faster. That answer stands only if the award behind it
 %  keeps those rules too: they may bind once this supplier wins.
 win_price(S, P, Cost, Award, Free, DL, W) :-
     model:demand(P,D), qty_bounds(S,P,D,Lo,_),
+    region_of(S, Fx, _),
+    price_tiers(S, P, [_-Raw|_]),
+    All is Raw*Fx rdiv 1000000,          % the discount that leaves a quote of 0
     (   (   Free == true,
-            discount_needed([parts([P])], S, P, Lo, none, DL, Off, [_-Ls]),
+            discount_needed([parts([P])], S, P, Lo, All, none, DL, won(Off, [_-Ls], Exact)),
             selectchk(P-_, Award, P-Ls, Mixed),
             \+ cross_violation(Mixed, _)
         ->  true
-        ;   discount_needed([], S, P, Lo, Cost, DL, Off, _)
+        ;   discount_needed([], S, P, Lo, All, Cost, DL, Won),
+            ( Won = won(Off, _, Exact) -> true ; Off = unknown )
         )
-    ->  unit_price(S, P, Lo, Now),
-        region_of(S, Fx, _),
-        price_tiers(S, P, [_-Raw|_]),
-        Win is Now - Off,
-        Cut is Off*1000000 rdiv Fx,
-        Quote is Raw - Cut,
-        mnum(Now, NJ), mnum(Win, WJ), mnum(Quote, QJ), mnum(Raw, RJ), mnum(Cut, OJ),
-        W = _{landed_price:NJ, winning_landed_price:WJ, quoted_price:RJ,
-              winning_quote:QJ, price_gap:OJ}
+    ->  (   Off == unknown
+        ->  W = _{undecided:true}
+        ;   unit_price(S, P, Lo, Now),
+            Win is Now - Off,
+            Cut is Off*1000000 rdiv Fx,
+            Quote is Raw - Cut,
+            mnum(Now, NJ), mnum(Win, WJ), mnum(Quote, QJ), mnum(Raw, RJ), mnum(Cut, OJ),
+            W = _{landed_price:NJ, winning_landed_price:WJ, quoted_price:RJ,
+                  winning_quote:QJ, price_gap:OJ, exact:Exact}
+        )
     ;   W = _{}
     ).
 
-%  Off per unit, and the award that starts to pay at that discount. Fails
-%  if no award can use the supplier.
-discount_needed(Opts, S, P, Lo, Cost, DL, Off, A) :-
+%! discount_needed(+Opts, +S, +P, +Lo, +All, +Cost, +DL, -Won) is semidet.
+%
+%  Won = won(Off, Award, Exact), the discount per unit and an award that pays
+%  at it, or unknown. Fails if no award can use the supplier.
+%
+%  An award that uses them needs a discount of (its cost - Cost) per unit.
+%  Trying that discount finds an award that needs less, until none does.
+discount_needed(Opts, S, P, Lo, All, Cost, DL, Won) :-
     ( Opts == [] -> Es = [] ; Es = [[add,ignore_portfolio]] ),
     snapshot(( patch_facts(Es),
         (   Cost == none
         ->  solve_model([deadline(DL)|Opts], award(_, Goal, _, _))
         ;   Goal = Cost
         ),
+        slice(DL, Soon),
         snapshot(( patch_facts([[set,at_least,P,S,Lo]]),
-                   solve_model([deadline(DL)|Opts], award(_, _, _, A0)) )),
-        needed(A0, S, P, Goal, Off0),
-        sharpen(12, S, P, Goal, Opts, DL, Off0-A0, Off-A),
-        legal_at(Off, S, P, Opts, A) )).
+                   solve_model([deadline(Soon)|Opts], R0) )),
+        Near is max(1 rdiv 100, min(1, All rdiv 2000)),
+        Q = q(S, P, Goal, Opts, DL, Near),
+        ( R0 = award(_, _, _, A0), needed(A0, S, P, Goal, Off0) -> true ; Off0 = none ),
+        (   number(Off0), Off0 =< All
+        ->  first_try(Q, Off0, A0, All, Won)
+        ;   % No award can use them at today's price, or the one found would not
+            % pay even if they gave the part away. Another one might.
+            try_at(q(S, P, Goal, [any_award|Opts], DL, Near), All, R),
+            (   R = wins(A) -> closer(12, Q, All-A, Won)
+            ;   R == loses, number(Off0) -> Won = won(Off0, A0, true)
+            ;   R == unknown -> Won = unknown )
+        ) )).
+
+first_try(Q, Off0, A0, All, Won) :-
+    try_at(Q, Off0, R),
+    (   R = wins(A) -> closer(12, Q, Off0-A, Won)
+    ;   legal_at(Q, Off0, A0) -> ( R == loses -> E = true ; E = false ), Won = won(Off0, A0, E)
+    ;   R == loses -> Step is max(1 rdiv 100, All rdiv 200), further(Q, Off0, Step, All, Won)
+    ;   Won = unknown ).
+
+%  Off wins with award A. What A itself needs is less.
+closer(N, Q, Off-A, Won) :-
+    Q = q(S, P, Goal, _, _, _),
+    (   N > 0, needed(A, S, P, Goal, Off1), Off1 < Off
+    ->  try_at(Q, Off1, R),
+        (   R = wins(A1) -> N1 is N-1, closer(N1, Q, Off1-A1, Won)
+        ;   legal_at(Q, Off1, A) -> ( R == loses -> E = true ; E = false ), Won = won(Off1, A, E)
+        ;   R == loses -> between_offs(Q, Off1, Off-A, Won)
+        ;   Won = won(Off, A, false) )
+    ;   Won = won(Off, A, false) ).
+
+%  Limits on shares of spend move with the price, so the award that pays at a
+%  discount can break them there. Then look for the nearest one that keeps them.
+further(Q, Bad, Step, All, Won) :-
+    (   Bad >= All -> Won = won(All, none, true)   % a quote of 0: no price wins
+    ;   Off is min(All, Bad + Step), try_at(Q, Off, R),
+        (   R = wins(A) -> between_offs(Q, Bad, Off-A, Won)
+        ;   R == loses -> Step1 is Step*4, further(Q, Off, Step1, All, Won)
+        ;   Won = unknown ) ).
+
+%  Discounts are in cents. A cent apart is close enough for a price in cents,
+%  and a cheap part gets a finer look.
+between_offs(Q, Bad, Good-A, Won) :-
+    arg(6, Q, Near),
+    (   Good - Bad =< Near -> Won = won(Good, A, true)
+    ;   Mid is round((Bad + Good)*50) rdiv 100, try_at(Q, Mid, R),
+        (   R = wins(A1)
+        ->  % What that award needs is nearer still, if it keeps the limits there.
+            Q = q(S, P, Goal, _, _, _),
+            (   needed(A1, S, P, Goal, Off1), Off1 > Bad, Off1 < Mid, legal_at(Q, Off1, A1)
+            ->  between_offs(Q, Bad, Off1-A1, Won)
+            ;   between_offs(Q, Bad, Mid-A1, Won) )
+        ;   R == loses -> between_offs(Q, Mid, Good-A, Won)
+        ;   Won = won(Good, A, false) ) ).
+
+%! try_at(+Q, +Off, -Result) is det.
+%  Result = wins(Award), cheaper than today's | loses, proven | unknown.
+%  Any cheaper award will do, so a first look need not finish.
+try_at(Q, Off, R) :-
+    Q = q(_, _, _, _, DL, _), slice(DL, Soon),
+    try_until(Q, Off, Soon, R0),
+    ( R0 == unknown -> try_until(Q, Off, DL, R) ; R = R0 ).
+
+try_until(q(S,P,Goal,Opts,_,_), Off, DL, R) :-
+    get_time(T),
+    (   T >= DL -> R = unknown
+    ;   Below is Goal - 1 rdiv 1000000000,
+        snapshot(( patch_facts([[set,price_shift,S,P,Off]]),
+                   solve_model([deadline(DL), max_cost(Below)|Opts], R0) )),
+        (   R0 = award(_, _, _, A), pair_units(A, P, S, U), U > 0 -> R = wins(A)
+        ;   R0 == infeasible -> R = loses
+        ;   R = unknown ) ).
+
+slice(DL, Soon) :- get_time(T), Soon is min(DL, T + max(0.5, (DL-T)/4)).
 
 %  A lower price changes shares of spend, so an award can keep the rules at
 %  one discount and break them at another.
-legal_at(Off, S, P, Opts, A) :-
+legal_at(q(S,P,_,Opts,_,_), Off, A) :-
     (   Opts \== [] -> true
     ;   snapshot(( patch_facts([[set,price_shift,S,P,Off]]), \+ cross_violation(A, _) )) ).
 
@@ -405,18 +487,6 @@ reach(N, A, S, P, Units, Goal, Off0, Off) :-
     ;   N > 0, N1 is N-1,
         Off1 is Off0 + (C - Goal)*1000000 rdiv (Units*(1000000-Ppm)),
         reach(N1, A, S, P, Units, Goal, Off1, Off)
-    ).
-
-sharpen(0, _, _, _, _, _, Best, Best) :- !.
-sharpen(N, S, P, Goal, Opts, DL, Off0-A0, Best) :-
-    (   Off0 > 0, get_time(T), T < DL,
-        snapshot(( patch_facts([[set,price_shift,S,P,Off0]]),
-                   solve_model([deadline(DL)|Opts], award(_, C, _, A)) )),
-        C < Goal, pair_units(A, P, S, Q), Q > 0,
-        needed(A, S, P, Goal, Off1), legal_at(Off1, S, P, Opts, A)
-    ->  N1 is N-1,
-        sharpen(N1, S, P, Goal, Opts, DL, Off1-A, Best)
-    ;   Best = Off0-A0
     ).
 
 %% ------------------------------------------------------------------ %%
@@ -448,14 +518,19 @@ targets(Req, DL, Res) :-
 cost_pair(S, P) :- distinct(S, ( model:cost(S,P,_) ; model:tier(S,P,_,_) ; model:bundle_cost(S,_,P,_) )).
 
 target_rows([], _, _, _, _, [], N, N).
+%  One hard quote must not use up the time of all the others.
 target_rows([S-P|T], Cost, A, Free, DL, Out, N0, N) :-
-    (   get_time(Now), Now >= DL
+    get_time(Now),
+    (   Now >= DL
     ->  Out = [], length(T, L), N is N0+L+1
-    ;   win_price(S, P, Cost, A, Free, DL, W),
+    ;   length([_|T], Left), Soon is min(DL, Now + max(2, (DL-Now)/Left)),
+        win_price(S, P, Cost, A, Free, Soon, W),
         (   get_dict(winning_quote, W, _)
-        ->  gap_pct(W, G), Out = [W.put(_{supplier:S, part:P, gap_pct:G})|Out1]
-        ;   Out = Out1 ),
-        target_rows(T, Cost, A, Free, DL, Out1, N0, N)
+        ->  gap_pct(W, G), Out = [W.put(_{supplier:S, part:P, gap_pct:G})|Out1], N1 = N0
+        ;   get_dict(undecided, W, _)
+        ->  Out = Out1, N1 is N0+1
+        ;   Out = Out1, N1 = N0 ),
+        target_rows(T, Cost, A, Free, DL, Out1, N1, N)
     ).
 gap_pct(W, G) :-
     get_dict(price_gap, W, A0), get_dict(quoted_price, W, B0), unq(A0, A), unq(B0, B),

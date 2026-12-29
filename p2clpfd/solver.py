@@ -370,7 +370,10 @@ class Solver:
         Returns:
             ``targets``, the smallest gap first: ``quoted_price``,
             ``winning_quote`` and ``gap_pct`` for each losing quote. At
-            exactly the winning quote they tie with today's award.
+            exactly the winning quote they tie with today's award. When
+            time ran out on a quote ``exact`` is False: it wins at that
+            price, and perhaps at a higher one. ``not_priced`` counts the
+            quotes nothing is known about.
         """
         answer = self._ask("targets", None, time_limit, limit=limit, **self._named(supplier, part))
         return {**answer, "status": _WORDS.get(answer["status"], answer["status"])}
@@ -388,7 +391,8 @@ class Solver:
             ``status``: ok, no_quote, disqualified (with ``reasons``),
             own_rules (their minimum exceeds their maximum) or infeasible.
             When ok: ``awarded``, ``extra_cost`` of ``asked`` units, and for
-            a loser ``winning_quote``.
+            a loser ``winning_quote``, with ``exact`` as in `targets`, or
+            ``undecided`` when time ran out before any price was found.
         """
         ppm = None if share_pct is None else Fraction(str(share_pct)) * 10_000
         return self._ask("why", None, time_limit, share=ppm, qty=qty, **self._named(supplier, part))

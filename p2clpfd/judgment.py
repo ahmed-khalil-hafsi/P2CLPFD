@@ -193,8 +193,8 @@ def assess_token_awards(solution: dict) -> list[Finding]:
     return [Finding(
         kind="token_award", severity="warning",
         say_to_user=(f"{first['supplier']} gets only {units(first['qty'])} of {units(first['of'])} {first['part']}, "
-                     f"which meets a supplier-count rule without giving you a real second source.{more} "
-                     f"Set a minimum share if you want one."),
+                     f"which is no real second source.{more} "
+                     f"A least share for every supplier who wins a part (min_award_pct) prevents that."),
         detail={"awards": tokens},
     )]
 

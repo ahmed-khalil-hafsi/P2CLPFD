@@ -7,7 +7,7 @@
        cross_violation/2, supplier_units/3, share_units/2, supplier_spend/3, total_spend/2,
        group_spend/3, group_has/2, suppliers_used/2, rebate_level/4, rebate_earned/4,
        landed/4, region_of/3, must_award/2,
-       bundle/3, bundle_bounds/6, offer_price/5,
+       bundle/3, bundle_bounds/6, offer_price/5, broken_rule/3, liftable/1, excused/2,
        money/2, pct/2
    ]).
 
@@ -82,6 +82,8 @@ million of the whole (5% = 50000), so 33.3% is exact too.
     price_shift/3,        % Supplier, Part, Money off the landed price
     model_gap/1,          % stop within this fraction of the bound
     ignore_portfolio/0,   % present: leave out rules that span parts
+    excepted/1,           % Rule that an award may break, see broken_rule/3
+    max_exceptions/1,     % N awards may break those rules
     money_scale/1.        % Integer
 
 fact(F) :-
@@ -93,6 +95,7 @@ fact(F) :-
         route_capacity/2, max_route_share/2, otif/2, min_otif/1, lead_time/3,
         max_lead_time/2, certification/2, required_cert/2, period_demand/3,
         period_capacity/4, holding_cost/2, price_shift/3, model_gap/1, ignore_portfolio/0,
+        excepted/1, max_exceptions/1,
         rebate_tier/4, spend_cap/2, spend_share_cap/2, min_total_award/2,
         max_total_suppliers/1, supplier_group/2, group_share_min/2, group_share_max/2,
         bundle_cost/4, bundle_moq/4, bundle_fixed/4,
@@ -186,14 +189,25 @@ periods(Ts) :- findall(T, period_demand(_,T,_), L), sort(L, Ts).
 %! qty_bounds(+Supplier, +Part, +Demand, -Lo, -Hi) is det.
 %  Smallest and largest non-zero award the pair's own rules allow.
 qty_bounds(S, P, D, Lo, Hi) :-
-    findall(L, ( moq(S, P, L) ; lower(S, P, D, L) ), Ls), max_list([1|Ls], Lo),
-    findall(H, upper(S, P, D, H), Hs), min_list([D|Hs], Hi).
+    bounds(strict, S, P, 1, D, Lo, Hi).
 
-lower(S, P, D, Q) :- share_min(P, S, Ppm), Q is -((-Ppm*D) div 1000000).
-lower(_, P, D, Q) :- min_award(P, Ppm), Q is -((-Ppm*D) div 1000000).
-lower(S, P, _, Q) :- at_least(P, S, Q).
-upper(S, P, _, Q) :- capacity(S, P, Q).
-upper(S, P, D, Q) :- share_max(P, S, Ppm), Q is (Ppm*D) // 1000000.
+%! bounds(+How, +Supplier, +Part, +Offer, +Demand, -Lo, -Hi) is det.
+%  How is `strict`, or `loose` to leave out the rules that may be broken.
+bounds(How, S, P, b(B), D, Lo, Hi) :- !,
+    ( bundle_moq(S, B, P, M) -> true ; M = D ),
+    findall(L, ( lower(R, S, P, D, L), counts(How, R) ), Ls), max_list([1,M|Ls], Lo),
+    findall(H, ( upper(R, S, P, D, H), counts(How, R) ), Hs), min_list([D|Hs], Hi).
+bounds(How, S, P, _, D, Lo, Hi) :-
+    findall(L, ( moq(S, P, L), counts(How, moq) ; lower(R, S, P, D, L), counts(How, R) ), Ls), max_list([1|Ls], Lo),
+    findall(H, ( upper(R, S, P, D, H), counts(How, R) ), Hs), min_list([D|Hs], Hi).
+counts(strict, _).
+counts(loose, Rule) :- \+ excepted(Rule).
+
+lower(share_min, S, P, D, Q) :- share_min(P, S, Ppm), Q is -((-Ppm*D) div 1000000).
+lower(min_award, _, P, D, Q) :- min_award(P, Ppm), Q is -((-Ppm*D) div 1000000).
+lower(at_least, S, P, _, Q) :- at_least(P, S, Q).
+upper(capacity, S, P, _, Q) :- capacity(S, P, Q).
+upper(share_max, S, P, D, Q) :- share_max(P, S, Ppm), Q is (Ppm*D) // 1000000.
 
 %! bundle(?Supplier, ?Name, -Parts) is nondet.
 %  Prices that hold only if the supplier wins every one of these parts.
@@ -202,10 +216,75 @@ bundle(S, B, Ps) :- setof(P, C^bundle_cost(S, B, P, C), Ps).
 %! bundle_bounds(+Supplier, +Bundle, +Part, +Demand, -Lo, -Hi) is det.
 %  A bundle covers all of a part unless its row says how little will do.
 %  The minimum order of the supplier's other quote does not apply to it.
-bundle_bounds(S, B, P, D, Lo, Hi) :-
-    ( bundle_moq(S, B, P, M) -> true ; M = D ),
-    findall(L, lower(S, P, D, L), Ls), max_list([1,M|Ls], Lo),
-    findall(H, upper(S, P, D, H), Hs), min_list([D|Hs], Hi).
+bundle_bounds(S, B, P, D, Lo, Hi) :- bounds(strict, S, P, b(B), D, Lo, Hi).
+
+%% ------------------------------------------------------------------ %%
+%%  Exceptions                                                         %%
+%% ------------------------------------------------------------------ %%
+
+%! liftable(?Rule) is nondet.
+%  Rules that can be broken for one supplier on one part. min_suppliers is
+%  broken by buying a part from one supplier where two are asked for.
+liftable(max_lead_time).
+liftable(required_cert).
+liftable(min_otif).
+liftable(min_suppliers).
+liftable(share_max).
+liftable(min_award).
+liftable(capacity).
+liftable(moq).
+
+reason_rule(lead_time(_,_), max_lead_time).
+reason_rule(certification(_), required_cert).
+reason_rule(otif(_,_), min_otif).
+
+%  Qualified, but for rules that may be broken.
+admitted(P, S) :- \+ ( disqualified(P, S, R), reason_rule(R, Rule), \+ excepted(Rule) ).
+
+%  Two suppliers are asked for and one may do: then nobody getting everything
+%  is the same rule, and one supplier getting everything is the exception.
+may_be_sole(P) :- excepted(min_suppliers), min_count(P, 2).
+
+%! offer_range(+Supplier, +Part, +Offer, +Demand, -Range, -Lo, -Hi) is det.
+%  What may be bought, Lo to Hi, and Range = x(From,To) for what of that
+%  breaks no rule. Range is 1 when no rule may be broken.
+offer_range(S, P, O, D, 1, Lo, Hi) :- \+ excepted(_), !, bounds(strict, S, P, O, D, Lo, Hi).
+offer_range(S, P, O, D, Range, Lo, Hi) :-
+    bounds(loose, S, P, O, D, Lo, Hi),
+    bounds(strict, S, P, O, D, From, To0),
+    ( may_be_sole(P) -> To is min(To0, D-1) ; To = To0 ),
+    ( qualified(P, S), From =< To -> Range = x(From,To) ; Range = x(1,0) ).
+
+%  No mode has quantities both inside and outside the range.
+range_modes(1, Ms, Ms) :- !.
+range_modes(x(From,To), Ms0, Ms) :-
+    ( From > To -> Cuts = [0-inf] ; A is From - 1, B is To + 1, Cuts = [0-A,From-To,B-inf] ),
+    findall(r(L,H,P,F),
+            ( member(r(L0,H0,P,F), Ms0), member(X-Y, Cuts),
+              L is max(L0, X), ( Y == inf -> H = H0 ; H is min(H0, Y) ), L =< H ), Ms).
+
+%! broken_rule(+Award, -At, -Rule) is nondet.
+%  At = at(Supplier,Part,Units) breaks Rule = Name-Actual-Limit, one of those
+%  that may be broken. Read off the facts, not off the optimizer.
+broken_rule(Award, at(S,P,Q), Rule-Actual-Limit) :-
+    member(P-Ls, Award), member(S-[O-Q], Ls), demand(P, D),
+    excepted(Rule),
+    broken(Rule, S, P, O, Q, D, Ls, Actual, Limit).
+broken(max_lead_time, S, P, _, _, _, _, A, M) :- disqualified(P, S, lead_time(A, M)).
+broken(min_otif, S, P, _, _, _, _, A, M) :- disqualified(P, S, otif(A, M)).
+broken(required_cert, S, P, _, _, _, _, missing, C) :- disqualified(P, S, certification(C)).
+broken(min_suppliers, _, P, _, _, _, [_], 1, 2) :- min_count(P, 2).
+broken(share_max, S, P, _, Q, D, _, A, M) :- share_max(P, S, M), Q*1000000 > M*D, A is Q*1000000 rdiv D.
+broken(min_award, _, P, _, Q, D, _, A, M) :- min_award(P, M), Q*1000000 < M*D, A is Q*1000000 rdiv D.
+broken(capacity, S, P, _, Q, _, _, Q, C) :- capacity(S, P, C), Q > C.
+broken(moq, S, P, O, Q, _, _, Q, M) :- integer(O), moq(S, P, M), Q < M.
+
+%! excused(+Award, +Violation) is semidet.
+%  A violation, see award_violation/2, of nothing but rules that may be broken.
+excused(_, count(P,1)) :- may_be_sole(P).
+excused(Award, pair(S,P,Q)) :-
+    memberchk(P-Ls, Award), memberchk(S-[O-Q], Ls), demand(P, D),
+    admitted(P, S), bounds(loose, S, P, O, D, Lo, Hi), Q >= Lo, Q =< Hi.
 
 %  A minimum share (or an explicit at_least) is a promise to the supplier:
 %  they are in the award. A minimum order only applies if they are.
@@ -326,15 +405,15 @@ live_bundle(single, Parts, Picks, S, B) :-
     ;   \+ ( member(P, Ps), \+ ( memberchk(P, Parts), bundle_part(S, B, Picks, P) ) )
     ).
 bundle_part(S, B, Picks, P) :-
-    demand(P, D), qualified(P, S),
+    demand(P, D), admitted(P, S),
     ( step_of(P, Step) -> true ; Step = 0 ),
     raw_offer(S, P, D, 1, Step, [S-B], Picks, re(_,_,_,_,_-b(B))), !.
 
 raw_block(single, _, Ss, _, Live, Picks, P, raw(P,D,NMin,NMax,Es,[],0), 0) :-
     demand(P, D),
-    min_count(P, NMin), max_count(P, NMax),
+    ( may_be_sole(P) -> NMin = 0 ; min_count(P, NMin) ), max_count(P, NMax),
     ( step_of(P, Step) -> true ; Step = 0 ),
-    findall(E, ( nth1(J, Ss, S), quoted(S, P), qualified(P, S),
+    findall(E, ( nth1(J, Ss, S), quoted(S, P), admitted(P, S),
                  raw_offer(S, P, D, J, Step, Live, Picks, E) ), Es),
     \+ ( must_win(S, P), \+ ( nth1(J, Ss, S), member(re(J,_,_,_,_), Es) ) ).
 raw_block(multi, Ts, Ss, NS, _, _, P, raw(P,D,0,1000,Es,Nested,H), Const) :-
@@ -352,13 +431,13 @@ raw_block(multi, Ts, Ss, NS, _, _, P, raw(P,D,0,1000,Es,Nested,H), Const) :-
 must_win(S, P) :- distinct(S, ( share_min(P, S, _) ; at_least(P, S, _) )), must_award(S, P), quoted(S, P).
 
 %  re(Class, Period, Zero, [r(Lo,Hi,Price,Fixed), ...], Offer), rational money.
-raw_offer(S, P, D, J, Step, Live, Picks, re(J,1,Z,Ms,S-Offer)) :-
+raw_offer(S, P, D, J, Step, Live, Picks, re(J,Range,Z,Ms,S-Offer)) :-
     (   alone(S, P), Offer = 1,
-        qty_bounds(S, P, D, Lo, Hi), Lo =< Hi,
+        offer_range(S, P, Offer, D, Range, Lo, Hi), Lo =< Hi,
         ( fixed_cost(S, P, F) -> true ; F = 0 ),
         price_tiers(S, P, Tiers)
     ;   member(S-B, Live), bundle_cost(S, B, P, C), Offer = b(B),
-        bundle_bounds(S, B, P, D, Lo, Hi), Lo =< Hi,
+        offer_range(S, P, Offer, D, Range, Lo, Hi), Lo =< Hi,
         ( bundle_fixed(S, B, P, F) -> true ; F = 0 ),
         Tiers = [0-C]
     ),
@@ -366,7 +445,8 @@ raw_offer(S, P, D, J, Step, Live, Picks, re(J,1,Z,Ms,S-Offer)) :-
     ;   Z = z
     ),
     tier_modes(Tiers, Offer, S, P, Lo, Hi, F, Ms0),
-    grid_modes(Step, D, Ms0, Ms),
+    grid_modes(Step, D, Ms0, Ms1),
+    range_modes(Range, Ms1, Ms),
     Ms \== [].
 
 %! picks(+Kind, +Parts, -Picks) is nondet.
@@ -489,6 +569,8 @@ spread_cost([at(I,E,_)|Ats], [R|Rs], Ref, Total, Left, Bs0, Bs) :-
 
 %% ---- rules that span parts ----
 
+rule_row(j(_,_,_,NC), _, row(exceptions, le, Most, [I-1], none)) :-
+    max_exceptions(Most), I is 2*NC + 2.
 %  Row bounds are whole numbers: what a rule allows is rounded inward.
 rule_row(J, _, row(capacity(S,U), le, Cap, Ws, Cs)) :-
     global_capacity(S, Cap), supplier_at(J, S, I), in_period(J, U, [I], Cs), ones(Cs, Ws).
@@ -676,7 +758,8 @@ carrying(Award, Hold) :-
 
 %! award_violation(+Award, -What) is nondet.
 %  Independent check of a single-period award against the facts. Any
-%  solution here is a bug in the solver, and callers treat it as one.
+%  solution here is a bug in the solver, and callers treat it as one. It
+%  knows nothing of exceptions: see ops.pl for how those are checked.
 award_violation(Award, demand(P)) :-
     demand(P, D), \+ ( memberchk(P-Ls, Award), part_units(Ls, D) ).
 award_violation(Award, pair(S,P,Q)) :-

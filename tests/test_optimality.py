@@ -221,6 +221,45 @@ def total_cost(rows: list[dict], award: list[int]):
     return total
 
 
+def broken_rules(rows: list[dict], split: tuple[int, ...], row: dict, qty: int) -> set[str]:
+    """Which rules one award breaks, of those an exception can be made to."""
+    demand, bundle = row["demand"], "bundle" in row
+    checks = {
+        "max_lead_time": row.get("lead_time", 0) > row.get("max_lead_time", 99),
+        "min_suppliers": sum(1 for q in split if q) < row.get("min_suppliers", 1),
+        "share_max": qty * 100 > row.get("share_max", 100) * demand,
+        "min_award_pct": qty * 100 < row.get("min_award_pct", 0) * demand,
+        "capacity": qty > row.get("capacity", demand),
+        "moq": not bundle and qty < row.get("moq", 1),
+    }
+    return {rule for rule, broken in checks.items() if broken}
+
+
+def cheapest_by_exceptions(rows: list[dict], rules: list[str]) -> dict[int, Fraction]:
+    """For every number of exceptions, the cheapest award that makes exactly that many."""
+    options = []
+    for part in dict.fromkeys(r["part"] for r in rows):
+        mine, splits = [r for r in rows if r["part"] == part], []
+        demand = mine[0]["demand"]
+        for split in itertools.product(range(demand + 1), repeat=len(mine)):
+            used = sum(1 for q in split if q)
+            if sum(split) != demand or not promised(mine, split) or used > mine[0].get("max_suppliers", used):
+                continue
+            broken = [broken_rules(mine, split, r, q) for r, q in zip(mine, split) if q]
+            if any(q and "bundle" in r and q < r.get("moq", demand) for r, q in zip(mine, split)):
+                continue
+            if all(b <= set(rules) for b in broken):
+                splits.append((split, sum(1 for b in broken if b)))
+        options.append(splits)
+    best: dict[int, Fraction] = {}
+    for combo in itertools.product(*options):
+        cost = total_cost(rows, [q for split, _ in combo for q in split])
+        made = sum(n for _, n in combo)
+        if cost is not None and (made not in best or cost < best[made]):
+            best[made] = cost
+    return best
+
+
 def brute_force(rows: list[dict], step: int = 0):
     parts = list(dict.fromkeys(r["part"] for r in rows))
     options = [legal_splits([r for r in rows if r["part"] == p], step) for p in parts]  # rows are in part order
@@ -358,6 +397,45 @@ class TestAgainstBruteForce(unittest.TestCase):
                         self.assertAlmostEqual(fixed["tco"], fix["tco"], places=6)
                     checked += 1
         self.assertGreater(checked, 10)
+
+    def test_exceptions_are_the_fewest_and_the_cheapest(self):
+        needed = saved = nothing = 0
+        for seed in range(CASES):
+            rng = random.Random(seed)
+            rows = random_event(rng)
+            if seed % 4 == 0:
+                rows = with_bundles(rng, rows)
+            rows = [{**r, "lead_time": rng.randint(10, 60), "max_lead_time": 40} for r in rows]
+            for s in {(r["supplier"], r["part"]) for r in rows}:  # a supplier has one lead time per part
+                same = [r for r in rows if (r["supplier"], r["part"]) == s]
+                for r in same:
+                    r["lead_time"] = same[0]["lead_time"]
+            rules = rng.sample(["max_lead_time", "min_suppliers", "share_max", "min_award_pct", "capacity", "moq"],
+                               rng.randint(1, 4))
+            with self.subTest(seed=seed, rules=rules, rows=rows):
+                self.solver.load_rows(rows)
+                best, answer = cheapest_by_exceptions(rows, rules), self.solver.exceptions(rules, counts=list(range(20)))
+                self.assertTrue(answer["complete"])
+                if not best:
+                    self.assertEqual((answer["status"], answer["options"]), ("infeasible", []))
+                    nothing += 1
+                    continue
+                expected, least = [], None
+                for made in sorted(best):
+                    if least is None or best[made] < least:
+                        least = best[made]
+                        expected.append((made, float(least)))
+                self.assertEqual(answer["fewest"], expected[0][0])
+                self.assertEqual(len(answer["options"]), len(expected))
+                for option, (made, cost) in zip(answer["options"], expected):
+                    self.assertTrue(option["optimal"])
+                    self.assertAlmostEqual(option["tco"], cost, places=6)
+                    self.assertEqual(option["exceptions"], len(option["awards_that_break_a_rule"]))
+                    if option is not answer["options"][-1]:
+                        self.assertEqual(option["exceptions"], made)
+                needed += answer["fewest"] > 0
+                saved += len(expected) > 1
+        self.assertGreater(min(needed, saved, nothing), CASES // 20)
 
     def test_lead_time_conflicts_list_every_way_out(self):
         checked = 0

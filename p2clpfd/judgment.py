@@ -20,7 +20,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Optional
 
-from .text import fix, limit, listed, money, percent, price, proof, rule_name, share, units
+from .text import fix, limit, listed, money, no_fix, percent, price, proof, rule_name, share, units
 
 # Conventions, not mathematics: the knobs a category manager would argue about.
 HIGH_CONCENTRATION = 60.0     # % of spend with one supplier
@@ -121,7 +121,7 @@ def assess_infeasibility(validation: dict, diagnosis: Optional[dict] = None) -> 
     if ways:
         advice = f"{'Any one of these' if len(ways) > 1 else 'This'} is enough: {listed(ways, 4, 'or')}."
     else:
-        advice = "No single rule is enough to change: more than one has to give."
+        advice = no_fix(diagnosis)
     return [Finding(
         kind="infeasible_explained" if ways or blocking else "infeasible_unexplained",
         severity="critical",

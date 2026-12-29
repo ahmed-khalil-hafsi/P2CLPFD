@@ -57,7 +57,7 @@ def limit(rule: str, value: Any) -> str:
         return f"{units(value)} days"
     if rule in MONEY_RULES:
         return money(value)
-    return percent(value) if rule in SHARE_RULES | SPEND_SHARE_RULES else units(value)
+    return percent(value) if rule in SHARE_RULES | SPEND_SHARE_RULES | {"min_otif"} else units(value)
 
 
 def share(part: float, whole: float) -> float:
@@ -104,6 +104,27 @@ def fix(row: dict) -> str:
     verb = "raise" if now is None or enough > now else "lower"
     was = "" if now is None else f" (now {limit(kind, now)})"
     return f"{verb} {name} to {limit(kind, enough)}{was}"
+
+
+def no_fix(diagnosis: dict) -> str:
+    """What an empty list of fixes means, which depends on whether every change was tried."""
+    if diagnosis.get("complete", True):
+        return "No single change is enough: more than one rule has to give."
+    return "Time ran out before a way out was found. Allow more time to look further."
+
+
+def broken(rule: dict) -> str:
+    """What an exception breaks: "lead time 45 days, limit 40 days"."""
+    kind, actual, most = rule["constraint"], rule["actual"], rule["limit"]
+    if kind == "required_cert":
+        return f"no {most} certificate"
+    if kind == "min_suppliers":
+        return f"the only supplier, {most} asked for"
+    name = {"max_lead_time": "lead time", "min_otif": "on-time delivery", "share_max": "share", "min_award": "share",
+            "capacity": "quantity", "moq": "quantity"}[kind]
+    least = "minimum" if kind in ("min_otif", "min_award", "moq") else "limit"
+    said = "not given" if actual is None else limit(kind, actual)
+    return f"{name} {said}, {least} {limit(kind, most)}"
 
 
 def no_award_because(reason: dict) -> str:

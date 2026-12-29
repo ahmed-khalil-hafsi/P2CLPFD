@@ -90,6 +90,7 @@ with Solver("quotes.csv", time_limit=60) as s:   # or Solver(rows), or s.load_te
 | `sensitivity(step=None)` | `negotiation_levers`: what each rule costs, largest first. |
 | `compare_scenarios(list, keep_award=True)` | `results` and `deltas` against the first scenario, and what its award would cost in each. |
 | `diagnose()` | When nothing is possible: each single change that would be `enough`, and the total it leads to. |
+| `exceptions(rules=None, counts=None)` | When a rule can't hold everywhere: the cheapest award for each number of exceptions to it. |
 | `correct(changes)` | Fixes the data or adds rules, in the form below, before anything is asked. |
 | `validate()`, `rules()` | Problems in the data, and the rules as they were read. |
 | `advise()`, `assess()` | The verdict and findings, and everything they are based on. |
@@ -150,7 +151,7 @@ judgment.py  text.py              from an award to advice, in words
 solver.py                         the Python API
 sheet.py  model.py  changes.py    files, columns, what-ifs  ->  exact facts
 engine.py                         one swipl process, JSON lines over a pipe
-pl/server.pl  pl/ops.pl           the questions: solve, why, targets, levers, diagnose
+pl/server.pl  pl/ops.pl           the questions: solve, why, targets, levers, diagnose, exceptions
 pl/model.pl                       what each rule means; every award is checked again here
 pl/alloc.pl                       the optimizer: integers in, integers out
 pl/block.pl  pl/lp.pl  pl/mend.pl   one part; the linear program; from its answers to an award
@@ -196,6 +197,13 @@ supplier break even, and repeating at that discount until nothing cheaper appear
 spend move with the price, so there the search closes in on the nearest price at which the award keeps them. One hard
 quote cannot use up the time of the others, and a price that is not proven in time says so. A rule's cost comes from loosening it
 and solving again. A fix comes from removing one rule, then searching for the least it has to move.
+
+**Exceptions.** An exception is one supplier's award on one part that breaks a rule. The optimizer treats their number as
+one more limit across parts and puts a price on each exception, as it does for a unit against a cap. The award for a
+number of exceptions is therefore the cheapest there is, found without trying combinations. The fewest that allow an
+award come from bisection. Exceptions can be made to lead times, certificates, on-time delivery, two suppliers per part,
+the largest and smallest share of a part, capacity and minimum orders. Rules on a supplier's whole award always hold, and
+so does a rule that asks for more than two suppliers on a part.
 
 `solve` stops at a proven gap of one millionth of the total, or at the time limit. It says `optimal` only when the gap
 is zero.

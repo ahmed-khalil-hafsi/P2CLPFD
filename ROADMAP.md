@@ -14,6 +14,9 @@ before any branching, and branching closes it slowly.
 equation in whole units. The engine searches for a solution until the time runs out instead of seeing that there is
 none.
 
+**Exceptions to more rules.** `exceptions` finds the cheapest places to break a rule on one supplier and one part. It
+keeps rules on a supplier's whole award, and a minimum of three or more suppliers on a part.
+
 **Discounts across parts.** "3% off the pumps if we also win the valves" can only be written as a bundle today, which
 fixes the volumes on both sides.
 

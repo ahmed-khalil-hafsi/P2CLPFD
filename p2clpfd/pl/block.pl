@@ -1,6 +1,6 @@
 :- module(block, [
        entry/6, entry_cost/3, entry_mode/3, block_min/3,
-       relaxed_min/2, close_entry/2, force_entry/2, split_at/5
+       relaxed_min/2, close_entry/2, force_entry/2, split_at/5, exceptional/2
    ]).
 
 /** <module> One block: a quantity to buy, split across entries
@@ -12,7 +12,10 @@
         Carry is what waiting one period saves on a unit; alloc.pl applies it.
 
     e(Class, Period, Zero, Modes, Lo, Hi, Rate, Base)
-        One quantity. Zero is `z` if it may be 0, `nz` if it must be active.
+        One quantity. In a one-period model Period can be x(From, To): any
+        quantity outside that range is an exception, and alloc.pl counts them.
+        No mode then has quantities on both sides of From or of To.
+        Zero is `z` if it may be 0, `nz` if it must be active.
         Modes = [m(Lo,Hi,Price,Fixed), ...] in increasing order: an active
         quantity X lies in one mode and costs Price*X + Fixed. The last four
         fields are the linear relaxation Base + Rate*X over Lo..Hi, always
@@ -80,6 +83,9 @@ mode_costs([m(L,H,P,F)|Ms], X, C0, C) :-
         mode_costs(Ms, X, C2, C)
     ;   mode_costs(Ms, X, C0, C)
     ).
+
+%! exceptional(+Period, +X) is semidet.
+exceptional(x(From,To), X) :- ( X < From -> true ; X > To ).
 
 %! entry_mode(+Modes, +X, -Mode) is semidet.
 %  The cheapest mode that holds X.

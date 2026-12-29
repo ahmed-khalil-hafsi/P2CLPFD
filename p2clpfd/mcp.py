@@ -136,6 +136,9 @@ _SCENARIOS = {
     },
 }
 _READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
+_PER = {"type": "string", "enum": ["award", "part"],
+        "description": "What counts as one exception. award (default): one supplier on one part. part: a part, however many "
+                       "suppliers break the rule there."}
 
 
 def _tool(name: str, title: str, description: str, schema: dict, **hints: bool) -> dict:
@@ -214,10 +217,11 @@ TOOLS = [
         "find_exceptions", "Where to break a rule",
         "Answers 'how close can we get?' when a rule cannot hold on every part, and 'where would an exception pay?' when "
         "it can. Finds the cheapest award for each number of exceptions, starting with the fewest possible, and says "
-        "which supplier would break the rule on which part. An exception is one supplier on one part. Put the rule "
-        "itself in corrections. Use this instead of trying exceptions one by one.",
+        "which supplier would break the rule on which part. Set per to part when the user counts parts, such as 'six late "
+        "items'. Put the rule itself in corrections. Use this instead of trying exceptions one by one.",
         _schema({"rules": {**_LIFTABLE, "description": f"The rules that may be broken. Left out: {', '.join(BUYERS_RULES)}. "
                                                       "Name only the rule the user asked about, so that no other is broken."},
+                 "per": _PER,
                  "counts": {"type": "array", "items": {"type": "integer", "minimum": 0},
                             "description": "Price these numbers of exceptions. Left out: the fewest possible, and 1, 2, 4 "
                                            "and 8 more."}}),
@@ -233,7 +237,8 @@ TOOLS = [
     _tool(
         "read_rules", "Read the rules back",
         "What the solver understood: demand and rules per part, each quote with its landed price after FX, freight "
-        "and adjustments, limits per supplier, and quotes excluded by qualification with the reason. A missing key "
+        "and adjustments, limits per supplier, and quotes excluded by qualification with the reason. Quotes that corrections "
+        "exclude are gone from the list, and excluded_by_corrections repeats those corrections. A missing key "
         "means no limit. Use it to confirm the rules with the user, and to see why a supplier is not considered.",
         _schema({}),
     ),
@@ -259,8 +264,9 @@ TOOLS = [
                 **_DATA, "corrections": _CORRECTIONS, "changes": _CHANGES_IN_SHORT,
                 "exceptions": {
                     "type": "object",
-                    "description": "Save an award from find_exceptions: the rules that may be broken, and how many times.",
-                    "properties": {"rules": _LIFTABLE, "count": {"type": "integer", "minimum": 0}},
+                    "description": "Save an award from find_exceptions: the rules that may be broken, how many times, and per as "
+                                   "it was there.",
+                    "properties": {"rules": _LIFTABLE, "count": {"type": "integer", "minimum": 0}, "per": _PER},
                     "required": ["rules", "count"],
                     "additionalProperties": False,
                 },
@@ -421,7 +427,8 @@ def _price_targets(args: dict) -> dict:
         report["next"] = (f"{report['not_priced']} quotes were not priced in the time allowed, so do not call this list "
                           f"complete. Name the supplier or part that matters.")
     if not all(t["exact"] for t in report["targets"]):
-        report["exact_false_means"] = "They win at winning_quote. Time ran out, so a somewhat higher price may win too."
+        report["exact_false_means"] = "They win at winning_quote. Time ran out, so a somewhat higher price may win too, " \
+                                      "but winning_quote_below does not."
     return report
 
 
@@ -514,19 +521,26 @@ def _exception(award: dict) -> str:
             f"{'; '.join(broken(b) for b in award['breaks'])}")
 
 
-def _proof_with_exceptions(award: dict) -> str:
+def _at_most(count: int, per: str) -> str:
+    if per == "part":
+        return f"exceptions on at most {count} part{'' if count == 1 else 's'}"
+    return f"at most {count} exception{'' if count == 1 else 's'}"
+
+
+def _proof_with_exceptions(award: dict, per: str) -> str:
     made = award["allowed"]
-    most = "however many exceptions are made" if made is None else f"with at most {made} exception{'' if made == 1 else 's'}"
+    most = "however many exceptions are made" if made is None else f"with {_at_most(made, per)}"
     return proof(award).replace("satisfies the rules", f"exists {most}")
 
 
 def _find_exceptions(args: dict) -> dict:
-    report = _load(args).exceptions(args.get("rules"), counts=args.get("counts"))
+    per = args.get("per", "award")
+    report = _load(args).exceptions(args.get("rules"), counts=args.get("counts"), per=per)
     out: dict = {"status": report["status"], "rules_that_may_be_broken": report["rules"],
-                 "fewest_possible": report["fewest"], "options": []}
+                 "counted_per": per, "fewest_possible": report["fewest"], "options": []}
     for award in report["options"]:
         made = award["awards_that_break_a_rule"]
-        row = {"exceptions": award["exceptions"], "tco": award["tco"], "proof": _proof_with_exceptions(award),
+        row = {"exceptions": award["exceptions"], "tco": award["tco"], "proof": _proof_with_exceptions(award, per),
                "where": [_exception(a) for a in made[:MOST_EXCEPTIONS]], "suppliers": _shares(award)}
         if len(made) > MOST_EXCEPTIONS:
             row["where_not_listed"] = len(made) - MOST_EXCEPTIONS
@@ -540,8 +554,10 @@ def _find_exceptions(args: dict) -> dict:
     elif report["fewest"] is None:
         out["say_to_user"] = "The fewest exceptions possible were not proven in the time allowed. Fewer may be enough."
     elif report["fewest"]:
-        out["say_to_user"] = (f"The rule cannot hold everywhere. At least {report['fewest']} "
-                              f"exception{'s are' if report['fewest'] > 1 else ' is'} needed.")
+        fewest, several = report["fewest"], report["fewest"] > 1
+        out["say_to_user"] = "The rule cannot hold everywhere. " + (
+            f"At least {fewest} part{'s need' if several else ' needs'} an exception." if per == "part" else
+            f"At least {fewest} exception{'s are' if several else ' is'} needed.")
     elif not options[-1]["exceptions"]:
         out["say_to_user"] = "No exception is needed, and none would save anything."
     if options and options[-1]["allowed"] is None and options[-1]["exceptions"]:
@@ -550,11 +566,12 @@ def _find_exceptions(args: dict) -> dict:
         out["not_covered"] = (f"The number of suppliers was kept on {listed(report['not_covered'], 5)}, where more than two "
                               f"are asked for.")
     if options:
-        out["next"] = ("Let the user choose. write_award saves an option with exceptions set to the rules and its number of "
-                       "exceptions.")
-        out["counting"] = ("One supplier on one part is one exception, so a part with two such suppliers counts twice. If the "
-                           "user counts parts, such as 'six late items', also price lifting the rule on just the parts of an "
-                           "option with compare_scenarios: it can cost less. Then say it is the best found, not proven.")
+        out["next"] = ("Let the user choose. write_award saves an option with exceptions set to the rules, its number of "
+                       "exceptions and the same per.")
+        out["counting"] = ("Each number counts parts with an exception, however many suppliers break the rule there."
+                           if per == "part" else
+                           "One supplier on one part is one exception, so a part with two such suppliers counts twice. If the "
+                           "user counts parts, such as 'six late items', call this again with per set to part.")
     return out
 
 
@@ -574,6 +591,13 @@ def _solve_trace(args: dict) -> dict:
     return trace
 
 
+def _read_rules(args: dict) -> dict:
+    rules = _load(args).rules()
+    # A quote that a correction takes out is gone before qualification, so excluded does not list it.
+    out = [c for c in args.get("corrections") or [] if c.get("exclude")]
+    return {**rules, "excluded_by_corrections": out} if out else rules
+
+
 def _write_award(args: dict) -> dict:
     from .report import award_csv
 
@@ -581,14 +605,16 @@ def _write_award(args: dict) -> dict:
     if os.path.exists(path) and not args.get("overwrite"):
         raise ToolError(f"{path} already exists. Choose another name, or pass overwrite if the user agrees.")
     wanted = args.get("exceptions")
+    per = (wanted or {}).get("per", "award")
     if wanted:
-        report = _load(args).exceptions(wanted["rules"], counts=[wanted["count"]], changes=args.get("changes"))
+        report = _load(args).exceptions(wanted["rules"], counts=[wanted["count"]], per=per,
+                                        changes=args.get("changes"))
         # Other numbers come back too, such as the fewest that allow an award.
         award = max((o for o in report["options"] if o["exceptions"] <= wanted["count"]),
                     key=lambda o: o["exceptions"], default=None)
         if award is None and report["options"]:
             return {"status": "infeasible", "fewest_possible": report["fewest"],
-                    "say_to_user": f"No award was found with at most {wanted['count']} exceptions, so nothing was saved."}
+                    "say_to_user": f"No award was found with {_at_most(wanted['count'], per)}, so nothing was saved."}
     else:
         award = _load(args).solve(changes=args.get("changes"))
     if award is None:
@@ -599,7 +625,8 @@ def _write_award(args: dict) -> dict:
     said |= {"before_rebates": f"The lines in the file add up to {money(award['tco'] + back)}. Rebates of {money(back)} come "
                               f"off that. Tell the user, because the file does not show them."} if back else {}
     return {**said, "status": "ok", "written_to": path, "tco": award["tco"], "optimal": award["optimal"],
-            "proof": _proof_with_exceptions(award) if wanted else proof(award), "parts": len(award["allocations"]), "lines": sum(len(a["suppliers"]) for a in award["allocations"]),
+            "proof": _proof_with_exceptions(award, per) if wanted else proof(award),
+            "parts": len(award["allocations"]), "lines": sum(len(a["suppliers"]) for a in award["allocations"]),
             "suppliers": _shares(award)}
 
 
@@ -629,7 +656,7 @@ _HANDLERS: dict[str, Callable[[dict], dict]] = {
     "diagnose": _diagnose,
     "find_exceptions": _find_exceptions,
     "validate_data": lambda args: _load(args).validate(),
-    "read_rules": lambda args: _load(args).rules(),
+    "read_rules": _read_rules,
     "solve_multiperiod": _solve_multiperiod,
     "solve_trace": _solve_trace,
     "write_award": _write_award,

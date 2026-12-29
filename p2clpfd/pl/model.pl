@@ -84,6 +84,7 @@ million of the whole (5% = 50000), so 33.3% is exact too.
     ignore_portfolio/0,   % present: leave out rules that span parts
     excepted/1,           % Rule that an award may break, see broken_rule/3
     max_exceptions/1,     % N awards may break those rules
+    max_exception_parts/1, % N parts may have such awards
     money_scale/1.        % Integer
 
 fact(F) :-
@@ -95,7 +96,7 @@ fact(F) :-
         route_capacity/2, max_route_share/2, otif/2, min_otif/1, lead_time/3,
         max_lead_time/2, certification/2, required_cert/2, period_demand/3,
         period_capacity/4, holding_cost/2, price_shift/3, model_gap/1, ignore_portfolio/0,
-        excepted/1, max_exceptions/1,
+        excepted/1, max_exceptions/1, max_exception_parts/1,
         rebate_tier/4, spend_cap/2, spend_share_cap/2, min_total_award/2,
         max_total_suppliers/1, supplier_group/2, group_share_min/2, group_share_max/2,
         bundle_cost/4, bundle_moq/4, bundle_fixed/4,
@@ -571,6 +572,8 @@ spread_cost([at(I,E,_)|Ats], [R|Rs], Ref, Total, Left, Bs0, Bs) :-
 
 rule_row(j(_,_,_,NC), _, row(exceptions, le, Most, [I-1], none)) :-
     max_exceptions(Most), I is 2*NC + 2.
+rule_row(j(_,_,_,NC), _, row(exceptions, le, Most, [I-1], none)) :-
+    max_exception_parts(Most), I is 2*NC + 3.
 %  Row bounds are whole numbers: what a rule allows is rounded inward.
 rule_row(J, _, row(capacity(S,U), le, Cap, Ws, Cs)) :-
     global_capacity(S, Cap), supplier_at(J, S, I), in_period(J, U, [I], Cs), ones(Cs, Ws).
@@ -634,7 +637,9 @@ switch(J, Money, Unit, sw(Js, 0, Hi, Lv)) :-
 
 %! solve_model(+Options, -Result) is det.
 %
-%  Options: kind(single|multi), parts(Ps), deadline(T), max_cost(Money).
+%  Options: kind(single|multi), parts(Ps), deadline(T), max_cost(Money),
+%  any_award to stop at the first one, and near(Money) to stop at one that is
+%  close to the best, as seen from Money.
 %  Result = award(Status, Cost, Bound, [Part-[Supplier-[Offer-Q,...],...],...])
 %         | infeasible | unknown(Bound).
 %  Status is `optimal` or `feasible`; Cost and Bound are rational money.
@@ -643,7 +648,7 @@ solve_model(Options, Result) :-
     ( memberchk(kind(Kind), Options) -> true ; Kind = single ),
     ( memberchk(parts(Ps), Options) -> true ; all_parts(Kind, Ps) ),
     ( memberchk(deadline(DL), Options) -> true ; DL = inf ),
-    ( memberchk(any_award, Options) -> Gap = inf ; model_gap(Gap) -> true ; Gap = 1.0e-6 ),
+    ( memberchk(any_award, Options) -> Gap = inf ; memberchk(near(A), Options) -> Gap = near(A) ; model_gap(Gap) -> true ; Gap = 1.0e-6 ),
     ( memberchk(max_cost(Max), Options) -> true ; Max = inf ),
     S = inc(none, none, Max, inf),
     forall(picks(Kind, Ps, Picks), solve_picks(Kind, Ps, Picks, DL, Gap, S)),
@@ -658,10 +663,11 @@ solve_model(Options, Result) :-
 all_parts(single, Ps) :- parts(Ps).
 all_parts(multi, Ps) :- findall(P, period_demand(P,_,_), L), sort(L, Ps).
 
-solve_picks(Kind, Ps, Picks, DL, Gap, S) :-
-    (   \+ ( Gap == inf, arg(1, S, C0), C0 \== none ),
+solve_picks(Kind, Ps, Picks, DL, Gap0, S) :-
+    (   \+ ( Gap0 == inf, arg(1, S, C0), C0 \== none ),
         compile(Kind, Ps, Picks, problem(Event, Scale, Const, Offers))
     ->  cutoff(S, Scale, Const, Cut),
+        ( Gap0 = near(A0) -> A is floor(A0*Scale - Const), Gap = near(A) ; Gap = Gap0 ),
         optimize(Event, [deadline(DL), cutoff(Cut), gap(Gap)], R),
         note_result(R, Kind, Scale, Const, Offers, S)
     ;   true

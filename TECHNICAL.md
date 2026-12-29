@@ -90,7 +90,7 @@ with Solver("quotes.csv", time_limit=60) as s:   # or Solver(rows), or s.load_te
 | `sensitivity(step=None)` | `negotiation_levers`: what each rule costs, largest first. |
 | `compare_scenarios(list, keep_award=True)` | `results` and `deltas` against the first scenario, and what its award would cost in each. |
 | `diagnose()` | When nothing is possible: each single change that would be `enough`, and the total it leads to. |
-| `exceptions(rules=None, counts=None)` | When a rule can't hold everywhere: the cheapest award for each number of exceptions to it. |
+| `exceptions(rules=None, counts=None, per="award")` | When a rule can't hold everywhere: the cheapest award for each number of exceptions to it. An exception is one supplier on one part, or with `per="part"` a part with any. |
 | `correct(changes)` | Fixes the data or adds rules, in the form below, before anything is asked. |
 | `validate()`, `rules()` | Problems in the data, and the rules as they were read. |
 | `advise()`, `assess()` | The verdict and findings, and everything they are based on. |
@@ -193,9 +193,12 @@ search splits on the rest. Good awards come from moving one supplier at a time t
 **Bundles.** The parts that share bundles are solved together, branching on whether each bundle is taken.
 
 **Questions about an award.** A winning quote is found by asking what discount makes the cheapest award that uses the
-supplier break even, and repeating at that discount until nothing cheaper appears. Limits on shares of
-spend move with the price, so there the search closes in on the nearest price at which the award keeps them. One hard
-quote cannot use up the time of the others, and a price that is not proven in time says so. A rule's cost comes from loosening it
+supplier break even, and then whether any award pays one cent below that discount. If one does, it needs less, and the
+question is asked again. Limits on shares of spend move with the price, so there the search also closes in on the nearest
+price at which the award keeps them. Every quote gets a quick look first and longer ones in turn, on up to four cores. When
+time runs out, the answer is a price that wins and a higher one that was proven not to. Where rules or rebates look at
+spend, a price above that can win again, because the supplier then bills enough to reach a level. That is not searched
+for. A rule's cost comes from loosening it
 and solving again. A fix comes from removing one rule, then searching for the least it has to move.
 
 **Exceptions.** An exception is one supplier's award on one part that breaks a rule. The optimizer treats their number as

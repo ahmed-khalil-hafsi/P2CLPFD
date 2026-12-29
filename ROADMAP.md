@@ -7,7 +7,7 @@ qualification, rebates and every rule across parts. It lists the rules it leaves
 on a part, one-off costs and award steps. Bundles cannot have periods.
 
 **Prove events with many rebates faster.** With 300 parts and 12 suppliers who each offer two rebate levels, the award
-is within 0.2% of the best possible after 20 seconds, but not proven. The bound in `pl/terms.pl` has a gap of about 0.4%
+is within 0.2% of the best possible after 20 seconds and 0.002% after 60, but not proven. The bound in `pl/terms.pl` has a gap of about 0.4%
 before any branching, and branching closes it slowly.
 
 **Notice limits on spend that leave no room.** At least 30% for a group whose only supplier may have at most 30% is an

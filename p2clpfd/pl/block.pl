@@ -10,6 +10,8 @@
         of them are non-zero. Nested = [T-Max, ...]: entries whose period is
         later than T may total at most Max (used by the multi-period model).
         Carry is what waiting one period saves on a unit; alloc.pl applies it.
+        In a block with charges in its prices, it is what the block pays once
+        if any of its quantities is an exception.
 
     e(Class, Period, Zero, Modes, Lo, Hi, Rate, Base)
         One quantity. In a one-period model Period can be x(From, To): any
@@ -109,14 +111,44 @@ better_mode([M1|Ms], X, C0, M0, M) :-
 
 %! block_min(+Block, -Cost, -Xs) is semidet.
 %  Cheapest quantities for one block. Fails if none is legal.
+block_min(block(I,D,NMin,NMax,Es,Nested,Once), Cost, Xs) :-
+    Once > 0, !,
+    block_min(block(I,D,NMin,NMax,Es,Nested,0), C0, Xs0),
+    (   any_exceptional(Es, Xs0)
+    ->  C1 is C0 + Once,
+        (   keep_rules(Es, Es1), block_min(block(I,D,NMin,NMax,Es1,Nested,0), C2, Xs2), C2 =< C1
+        ->  Cost = C2, Xs = Xs2
+        ;   Cost = C1, Xs = Xs0 )
+    ;   Cost = C0, Xs = Xs0 ).
 block_min(block(_,D,NMin,NMax,Es,Nested,_), Cost, Xs) :-
     node(Es, D, NMin, NMax, Nested, Node),
     search(Node, D, NMin, NMax, Nested, none, best(Cost, Xs)).
 
 %! relaxed_min(+Block, -LB) is semidet.
 %  A quick lower bound on block_min/3. Fails if it can see none is legal.
+relaxed_min(block(I,D,NMin,NMax,Es,Nested,Once), LB) :-
+    Once > 0, !,
+    relaxed_min(block(I,D,NMin,NMax,Es,Nested,0), LB0),
+    LB1 is LB0 + Once,
+    (   keep_rules(Es, Es1), relaxed_min(block(I,D,NMin,NMax,Es1,Nested,0), LB2)
+    ->  LB is min(LB1, LB2)
+    ;   LB = LB1 ).
 relaxed_min(block(_,D,NMin,NMax,Es,Nested,_), LB) :-
     node(Es, D, NMin, NMax, Nested, node(LB,_,_,_)).
+
+any_exceptional([e(_,T,_,_,_,_,_,_)|Es], [X|Xs]) :-
+    ( X > 0, exceptional(T, X) -> true ; any_exceptional(Es, Xs) ).
+
+%! keep_rules(+Entries, -Entries1) is semidet.
+%  Without the modes that are exceptions. The order stays, so answers do too.
+keep_rules([], []).
+keep_rules([E|Es], [E1|Out]) :-
+    E = e(J,T,Z,Ms,_,_,_,_),
+    (   compound(T), exclude(exceptional_mode(T), Ms, Ms1), Ms1 \== Ms
+    ->  entry(J, T, Z, Ms1, E1, true)
+    ;   E1 = E ),
+    keep_rules(Es, Out).
+exceptional_mode(T, m(L,_,_,_)) :- exceptional(T, L).
 
 %  node(LB, Es, Xs, Branch): Branch is `exact` when the relaxed answer is
 %  legal at its relaxed cost, else where to split.

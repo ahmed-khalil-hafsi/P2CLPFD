@@ -102,12 +102,12 @@ For a package or rebate:
 - A token second source. "At least two suppliers" is met by one unit to the second. If advice flags it, suggest
   `min_award_pct` and price it with `compare_scenarios`. It can cost next to nothing.
 - A winning price is where a supplier starts to win with everything else unchanged. `would_win_qty` says how much.
-  With `exact` false, they win at that price and perhaps at a higher one. A quote that was not priced is not hopeless.
+  With `exact` false, they win at that price and perhaps at a higher one, but not at `winning_quote_below`. A quote that was not priced is not hopeless.
 - When a rule cannot hold everywhere, price two routes: moving the rule for everyone (`fixes_for_all` in `diagnose`), and
   keeping it with a few exceptions (`find_exceptions`). Either can be cheaper. Show the fewest exceptions, and what more
   of them save. If the reply of `diagnose` has `across_parts_too`, exceptions on the blocked parts alone are not enough.
 - An exception is one supplier's award on one part, so an item with two late suppliers counts twice. If the user counts
-  items, also price lifting the rule on just the parts of an option, with `compare_scenarios`. It can cost less. Name the
-  exceptions, because someone has to accept each.
+  items, as in "six late items", set `per` to `part`, in `find_exceptions` and again in `write_award`. Name the exceptions,
+  because someone has to accept each.
 - An `incomplete` reply from `diagnose` lists fixes that work, but others may too.
 - Changing a rule is the user's decision. Price the options and let them choose.

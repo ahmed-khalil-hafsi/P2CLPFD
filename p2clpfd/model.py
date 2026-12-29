@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import difflib
 import re
+import unicodedata
 from fractions import Fraction
 from typing import Any, NamedTuple, Optional
 
 from .errors import DataError
+from .safety import clean_name
 from .sheet import Table
 
 PPM = 10_000  # one percent, in parts per million
@@ -146,9 +148,9 @@ def parse(column: str, text: str, decimal_comma: bool = False) -> Any:
     """One cell as a value. Raises ValueError with a reason a buyer can act on."""
     kind = COLUMNS[column].kind
     if kind == "name":
-        return text
+        return clean_name(text)
     if kind == "names":
-        return tuple(dict.fromkeys(n.strip() for n in re.split(r"[;|]", text) if n.strip()))
+        return tuple(dict.fromkeys(clean_name(n) for n in re.split(r"[;|]", text) if n.strip()))
     if kind == "flag":
         if text.lower() in _TRUE:
             return True
@@ -244,6 +246,10 @@ class Event:
             (k[1], k[2]) for k in self.facts
             if k[0] in ("cost", "tier") and supplier in (None, k[1]) and part in (None, k[2])
         })
+
+    def without_demand(self) -> list[str]:
+        """Parts someone quoted on that nobody says how many to buy of."""
+        return sorted({p for _, p in self.quotes()} - {k[1] for k in self.facts if k[0] == "demand"})
 
     def copy(self) -> "Event":
         twin = Event()
@@ -389,7 +395,7 @@ def event_from_table(table: Table) -> Event:
                 row[column] = parse(column, text, table.decimal_comma)
             except ValueError as exc:
                 who = "/".join(cells.get(h, "?") for h, c in names.items() if c in ("supplier", "part"))
-                fail(line, f"{column} for {who} is {text!r}, which {exc}.")
+                fail(line, f"{column} for {who[:200]} is {text[:80]!r}, which {exc}.")
         part, supplier = row.pop("part", None), row.pop("supplier", None)
         if part and not supplier and (not row or _TOTAL.match(part)):
             event.note(f"{word.capitalize()} {line} ({part!r}) names no supplier, so it was read as a total or a "
@@ -450,6 +456,7 @@ def event_from_table(table: Table) -> Event:
         event.drop(part=part)
         event.note(f"{part} has a demand of zero, so it is left out.")
     _look_twice(event)
+    _look_alike(event)
     return event
 
 
@@ -573,6 +580,19 @@ def _finish_periods(event: Event, periods: dict, table: Table) -> None:
                 event.facts[("period_capacity", supplier, part, period)] = most
         if None not in offers:
             event.facts[("capacity", supplier, part)] = sum(offers, Fraction(0))
+
+
+def _look_alike(event: Event) -> None:
+    """One company under two spellings is two suppliers here, each with a cap of its own."""
+    # Punctuation can tell two part numbers apart, but hardly ever two companies.
+    for what, names, ignored in (("supplier", event.suppliers, r"[\W_]+"), ("part", event.parts, r"\s+")):
+        spelled: dict[str, list[str]] = {}
+        for name in names:
+            spelled.setdefault(re.sub(ignored, "", unicodedata.normalize("NFKC", name).casefold()) or name, []).append(name)
+        for same in spelled.values():
+            if len(same) > 1:
+                event.note(f"{' and '.join(map(repr, same))} are read as different {what}s. If they are the same one, "
+                           f"spell them alike: limits and totals are counted for each spelling separately.")
 
 
 def _look_twice(event: Event) -> None:

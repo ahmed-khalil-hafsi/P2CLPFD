@@ -52,12 +52,15 @@ def find_swipl() -> str:
                 f"P2CLPFD_SWIPL is set to {override!r}, which is not an executable."
             )
         return found
+    if os.name == "nt":
+        # The installer does not add itself to PATH. Looking here first also
+        # keeps a swipl.exe that was planted beside a quote file from running,
+        # because Windows searches the current folder before PATH.
+        for root in filter(None, map(os.environ.get, ("ProgramFiles", "ProgramFiles(x86)"))):
+            candidate = Path(root) / "swipl" / "bin" / "swipl.exe"
+            if candidate.exists():
+                return str(candidate)
     found = shutil.which("swipl")
-    if not found and os.name == "nt":
-        # The Windows installer does not add itself to PATH by default.
-        candidate = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
-        candidate = candidate / "swipl" / "bin" / "swipl.exe"
-        found = str(candidate) if candidate.exists() else None
     if not found:
         raise SwiPrologNotFound(INSTALL_HINT)
     return found
@@ -123,7 +126,8 @@ class Engine:
             self._proc = subprocess.Popen(
                 [path, "-f", "none", "-q", "-O", "-g", "main", "-t", "halt", str(SERVER)],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, encoding="utf-8", env=env,
+                stderr=subprocess.PIPE, encoding="utf-8", errors="replace", env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except OSError as exc:
             raise SwiPrologNotFound(f"could not start {path}: {exc}") from exc
@@ -153,6 +157,10 @@ class Engine:
             except OSError:
                 pass  # it was mid-write when it stopped
 
+    def version(self) -> str:
+        """The version of SWI-Prolog, such as "9.0.4"."""
+        return ".".join(map(str, swipl_version(self._swipl or find_swipl()))) or "unknown"
+
     # ── requests ──
 
     def load(self, facts: list) -> None:
@@ -181,8 +189,9 @@ class Engine:
 
     def _exchange(self, request: dict, wait: float) -> dict:
         assert self._proc and self._proc.stdin
+        message = json.dumps(request, default=_encode, allow_nan=False) + "\n"
         try:
-            self._proc.stdin.write(json.dumps(request, default=_encode) + "\n")
+            self._proc.stdin.write(message)
             self._proc.stdin.flush()
             line = self._lines.get(timeout=wait)
         except queue.Empty:
@@ -190,11 +199,11 @@ class Engine:
             raise EngineError(
                 f"the engine did not answer within {wait:.0f} seconds and was stopped"
             ) from None
-        except (OSError, KeyboardInterrupt):
+        except BaseException as exc:
             # Whatever it was doing, its next line would answer the wrong question.
             errors = self._stderr()
             self.close()
-            if errors:
+            if errors and isinstance(exc, OSError):
                 raise EngineError(f"the engine stopped: {errors}") from None
             raise
         if line is None:
@@ -217,8 +226,12 @@ class Engine:
 
 def _pump(stream: Any, sink: Any, at_end: tuple) -> None:
     """Move lines to `sink`, then whatever marks the end of the stream."""
-    with stream:
-        for line in stream:
-            sink(line)
-    for marker in at_end:
-        sink(marker)
+    try:
+        with stream:
+            for line in stream:
+                sink(line)
+    except (OSError, ValueError):
+        pass  # closed or unreadable: either way nothing more will come
+    finally:
+        for marker in at_end:
+            sink(marker)

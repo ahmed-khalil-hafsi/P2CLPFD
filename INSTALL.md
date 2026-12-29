@@ -9,7 +9,7 @@ It needs two things: SWI-Prolog 9.0 or later, and Python 3.9 or later. Nothing i
 | macOS | `brew install swi-prolog` |
 | Ubuntu 24.04, Debian 12 or later | `sudo apt install swi-prolog` |
 | Any, with conda | `conda install -c conda-forge swi-prolog` |
-| Windows | the installer from [swi-prolog.org](https://www.swi-prolog.org/download/stable) (not tested by this project) |
+| Windows | `winget install SWI-Prolog.SWI-Prolog`, `choco install swi-prolog`, or the installer from [swi-prolog.org](https://www.swi-prolog.org/download/stable) |
 
 If it is somewhere unusual, set `P2CLPFD_SWIPL` to the `swipl` program.
 
@@ -21,6 +21,29 @@ pip install p2clpfd
 
 To have it as a command without touching your other packages, use `uv tool install p2clpfd` or `pipx install p2clpfd`.
 For the newest code, install `git+https://github.com/ahmed-khalil-hafsi/P2CLPFD` instead. Without installing, from a copy of the repository: `python3 -m p2clpfd`.
+
+### On a machine without internet access
+
+P2CLPFD has no Python dependencies, so one wheel is all there is to carry over. Install SWI-Prolog the way your company
+installs software, then:
+
+```bash
+pip download --no-deps p2clpfd                    # where there is internet
+pip install --no-index p2clpfd-*.whl              # where there is not
+```
+
+### As a container
+
+There is no published image. Build your own from a copy of the repository:
+
+```bash
+docker build -t p2clpfd .
+docker run --rm --network none --read-only --cap-drop ALL -v "$PWD:/data:ro" p2clpfd quotes.csv
+docker run --rm --network none --read-only --cap-drop ALL -v "$PWD:/data:ro" p2clpfd report quotes.csv > award.html
+```
+
+It runs as an ordinary user, and needs neither a network nor a writable disk. For an agent, the command is
+`docker run --rm -i --network none -v "/path/to/quotes:/data:ro" p2clpfd mcp`, and files are then named `/data/...`.
 
 ## 3. Check
 
@@ -48,6 +71,9 @@ Claude Desktop, Cursor and other MCP clients:
 
 Desktop apps often do not see your shell's PATH. If the server does not start, give the full path that
 `which p2clpfd` prints, and add `"env": { "P2CLPFD_SWIPL": "/full/path/to/swipl" }`.
+
+To limit an agent to some folders, set `P2CLPFD_ALLOWED_DIRS` in the same `env`. [SECURITY.md](https://github.com/ahmed-khalil-hafsi/P2CLPFD/blob/main/SECURITY.md)
+explains what the server can and cannot do.
 
 ## Upgrading from 0.x
 

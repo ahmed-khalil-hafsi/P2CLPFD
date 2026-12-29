@@ -25,6 +25,7 @@ from typing import Any, Optional, Union
 
 from .errors import DataError
 from .model import COLUMNS, Event, canonical, closest, parse
+from .safety import clean_name
 
 _RELATIVE = re.compile(r"[+-]\s*\d+(\.\d+)?\s*%")
 _WHO = ("supplier", "part")
@@ -122,7 +123,10 @@ def parse_flag(value: Any) -> bool:
 def _known(event: Event, what: str, name: Any, fields: dict) -> Optional[str]:
     if name is None:
         return None
-    name = str(name)
+    try:
+        name = clean_name(str(name))
+    except ValueError as exc:
+        raise DataError(f"the {what} {str(name)[:80]!r} {exc}") from None
     names = event.suppliers if what == "supplier" else event.parts
     if name in names:
         return name
@@ -309,6 +313,10 @@ def _legacy_remove(event: Event, name: str, args: list[str], text: str) -> None:
         if name not in _LEGACY and name not in _BY_NAME and name != "rebate":
             _legacy_shape(name, args, text)  # raises, with a suggestion
         name_keys = [k for k in event.facts if k[0] == name or (name == "cost" and k[0] == "tier")]
+    try:
+        args = [a if a == "_" else clean_name(a) for a in args]
+    except ValueError as exc:
+        raise DataError(f"{text!r}: a name in it {exc}") from None
     for key in name_keys:
         values = [*key[1:]][: len(args)]
         if all(a == "_" or a == str(v) for a, v in zip(args, values)):

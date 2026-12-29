@@ -20,6 +20,7 @@ from typing import Any, Callable, Optional
 from . import __version__
 from .errors import P2CLPFDError
 from .model import COLUMNS
+from .safety import allowed_path, clean_name, write_whole
 from .solver import DEFAULT_TIME_LIMIT, Solver
 from .text import fix, money, proof
 
@@ -245,7 +246,7 @@ def _load(args: dict) -> Solver:
         raise ToolError("give the data as exactly one of: file, rows, csv_text"
                         + (f" (got {' and '.join(given)})" if given else ""))
     if given[0] == "file":
-        _solver.load(os.path.expanduser(args["file"]))
+        _solver.load(allowed_path(args["file"]))
     elif given[0] == "rows":
         _solver.load_rows(args["rows"])
     else:
@@ -262,10 +263,16 @@ _NO_AWARD = {
 }
 
 
+def _cleaned(names: list) -> list:
+    """Names as they were loaded, so that one copied from the file is found."""
+    return [clean_name(str(n)) for n in names]
+
+
 def _brief(award: dict, parts: Optional[list] = None) -> dict:
     """An award that fits in a conversation, with the proof in words."""
     listed = award["allocations"]
     if parts:
+        parts = _cleaned(parts)
         listed = [a for a in listed if a["part"] in set(parts)]
         missing = set(parts) - {a["part"] for a in listed}
         if missing:
@@ -365,7 +372,7 @@ def _solve_multiperiod(args: dict) -> dict:
 
 def _solve_trace(args: dict) -> dict:
     trace = _load(args).solve_trace()
-    wanted = set(args.get("parts") or trace["parts"][:MOST_PARTS])
+    wanted = set(_cleaned(args.get("parts") or []) or trace["parts"][:MOST_PARTS])
     for phase in trace["phases"]:
         phase["vars"] = [v for v in phase["vars"] if v["part"] in wanted]
     return trace
@@ -374,13 +381,12 @@ def _solve_trace(args: dict) -> dict:
 def _write_report(args: dict) -> dict:
     from . import report
 
-    path = os.path.expanduser(args["output_path"])
+    path = allowed_path(args["output_path"], write=True)
     if os.path.exists(path) and not args.get("overwrite"):
         raise ToolError(f"{path} already exists. Choose another name, or pass overwrite if the user agrees.")
     scenarios = [{"name": "as it is", "changes": []}, *args["scenarios"]] if args.get("scenarios") else None
     payload = report.build(_load(args), args["file"], scenarios=scenarios)
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(report.render_html(payload))
+    write_whole(path, report.render_html(payload))
     return {
         "status": "ok", "written_to": path, "tco": payload["tco"], "verdict": payload["verdict"],
         "source_sha256": payload["source"]["sha256"],
@@ -538,13 +544,13 @@ def serve() -> None:
     """Answer requests on stdin until it closes."""
     for stream in (sys.stdin, sys.stdout):
         if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8", newline="\n")
+            stream.reconfigure(encoding="utf-8", errors="replace", newline="\n")
     for line in sys.stdin:
         if not line.strip():
             continue
         try:
             message = json.loads(line)
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
             answer: Optional[dict] = _reply(None, error={"code": -32700, "message": f"Parse error: {exc}"})
         else:
             answer = handle(message)

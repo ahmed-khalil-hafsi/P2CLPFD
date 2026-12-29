@@ -116,7 +116,7 @@ class TestNames(unittest.TestCase):
         with Solver([quote(supplier="ACME Corp."), quote(supplier="Acme Corp")]) as solver:
             report = solver.validate()
         self.assertEqual(report["status"], "warning")
-        self.assertIn("read as different suppliers", report["issues"][0]["message"])
+        self.assertIn("look like one supplier", report["issues"][0]["message"])
 
     def test_placeholders_are_not_names(self):
         for name in ("*", "null", "true", "false", "\u200b", "x" * 301):

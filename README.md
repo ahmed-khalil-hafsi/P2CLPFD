@@ -52,12 +52,12 @@ Start with `p2clpfd sample`, which writes an example `quotes.csv`.
 | Question | Command |
 |---|---|
 | What should I award, and what should I worry about? | `p2clpfd quotes.csv` |
-| Just the award | `p2clpfd solve quotes.csv` |
+| Just the award, also as a file | `p2clpfd solve quotes.csv -o award.csv` |
 | Why did supplier1 lose part1, and what would 20% for them cost? | `p2clpfd why quotes.csv supplier1 part1 --share 20` |
 | What would each loser have to quote? | `p2clpfd targets quotes.csv` |
 | Which of our rules cost money? | `p2clpfd sensitivity quotes.csv` |
 | What if supplier2 raises prices 10%? | `p2clpfd whatif quotes.csv "supplier=supplier2 unit_cost=+10%"` |
-| Why is no award possible? | `p2clpfd diagnose quotes.csv` |
+| Why is no award possible, and what does each way out cost? | `p2clpfd diagnose quotes.csv` |
 | Is my data sound? | `p2clpfd validate quotes.csv` |
 | What rules did it read? | `p2clpfd rules quotes.csv` |
 | How did the rules narrow it down? | `p2clpfd trace quotes.csv` |
@@ -65,7 +65,8 @@ Start with `p2clpfd sample`, which writes an example `quotes.csv`.
 | Something I can file or send to a colleague | `p2clpfd report quotes.csv -o award.html` |
 | Does a saved award still hold? | `p2clpfd verify award.html quotes.csv` |
 
-Every command takes `--json`. A file named `-` is read from stdin. Exit codes: 0 answered, 1 no award is possible or
+Every command takes `--fix`, which corrects the data or adds a rule without editing the file:
+`--fix "supplier='TI Inc' rename=TI" --fix "global_share_cap=40"`. Every command takes `--json`. A file named `-` is read from stdin. Exit codes: 0 answered, 1 no award is possible or
 the data has an error, 2 bad input, 3 out of time.
 
 ## Give it to an agent
@@ -83,13 +84,13 @@ the data has an error, 2 bad input, 3 out of time.
 ```
 
 Then ask in your own words: *"Here are the quotes. Keep two sources on the valve and nobody above 40%. Who wins, and
-what do I say to the others?"* The agent can pass a file or the quotes themselves. Twelve tools cover the table above.
-Answers carry sentences to quote, so the model does not have to interpret numbers, and mistakes come back as messages it
-can act on.
+what do I say to the others?"* The agent passes the file, plus a short list of `corrections`: the rules you told it, and any
+name or price that needs fixing. Every answer repeats what is doubtful about the data until it is settled, such as award
+rules on a second sheet, one supplier spelled two ways, or a price per 100 among prices per unit.
 
 ## The file
 
-One row per supplier and part, as .csv, .tsv, .xlsx or .json. Four columns are required, and the rest are rules you
+One row per supplier and part, as .csv, .tsv, .xlsx or .json. A sheet with a column per supplier works too. Four columns are required, and the rest are rules you
 add when you need them. An empty cell means no limit.
 
 ```csv
@@ -103,7 +104,7 @@ valve,borex,250,14.20,,,
 | Limits on one quote | `capacity`, `moq`, `share_min`, `share_max` |
 | Price | `unit_cost`, `price_breaks` such as `1:4.20; 1000:3.90`, or a row per break with `tier_from` |
 | One-off cost if awarded | `fixed_cost` |
-| Number of suppliers on a part | `min_suppliers`, `max_suppliers`, `dual_source` |
+| Number of suppliers on a part, and the least each gets | `min_suppliers`, `max_suppliers`, `dual_source`, `min_award_pct` |
 | Limits across all parts | `global_capacity`, `global_share_cap` |
 | Rebate on all spend from a volume | `rebate_threshold`, `rebate_pct` |
 | Landed cost | `region`, `fx_rate`, `logistics_cost`, `noncost_adj` |
@@ -162,7 +163,8 @@ saved, and it is never called optimal. Capping a supplier's share of spend, rath
 - **Quote files are not trusted.** Oversized, malformed and disguised input is refused with a reason.
 - **An award can be checked later.** A report carries the checksum of its quote file, and `p2clpfd verify` applies every
   rule again in separate code, adds the total up and solves once more.
-- **An agent can be fenced in.** The MCP server reads quote files, writes reports and does nothing else.
+- **An agent can be fenced in.** The MCP server reads quote files, writes reports and award lists, and does nothing
+  else.
 - **The license is GPL v3.** Using and changing it inside your company carries no duty to publish. Distributing it does.
 
 Prices given to an agent do reach that agent's model provider. [SECURITY.md](https://github.com/ahmed-khalil-hafsi/P2CLPFD/blob/main/SECURITY.md) has the details,

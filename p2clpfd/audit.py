@@ -32,7 +32,7 @@ RECORDED = ("generated_at", "version", "engine", "source", "corrections", "award
 #: Facts :func:`check` applies. One outside this list is named, never skipped quietly.
 _APPLIED = {
     "demand", "cost", "tier", "capacity", "moq", "share_min", "share_max", "fixed_cost", "min_suppliers",
-    "max_suppliers", "dual_source", "share_increment", "global_capacity", "max_global_share", "noncost_adjustment",
+    "max_suppliers", "dual_source", "min_award", "share_increment", "global_capacity", "max_global_share", "noncost_adjustment",
     "region", "fx_rate", "logistics_cost", "rebate", "supplier_route", "route_capacity", "max_route_share", "otif",
     "min_otif", "lead_time", "max_lead_time", "certification", "required_cert",
 }
@@ -170,6 +170,8 @@ def _broken(facts: dict, supplier: str, part: str, qty: int, need: Fraction, ste
     smallest, largest, most_pct = get(("moq", supplier, part)), get(("capacity", supplier, part)), get(("share_max", part, supplier))
     if smallest is not None and qty < smallest:
         out.append(f"is awarded {units(qty)}, below their minimum order of {units(smallest)}.")
+    if qty * 100 < get(("min_award", part), 0) * need:
+        out.append(f"is awarded {units(qty)}, less than the {percent(_n(get(('min_award', part))))} of the part that anyone awarded it must get.")
     if largest is not None and qty > largest:
         out.append(f"is awarded {units(qty)}, above their capacity of {units(largest)}.")
     if most_pct is not None and qty * 100 > most_pct * need:

@@ -20,6 +20,7 @@ COLUMN = {
     "capacity": "capacity", "moq": "moq", "share_max": "share_max", "share_min": "share_min",
     "min_suppliers": "min_suppliers", "max_suppliers": "max_suppliers",
     "global_capacity": "global_capacity", "max_global_share": "global_share_cap",
+    "min_award": "min_award_pct", "max_lead_time": "max_lead_time",
 }
 
 
@@ -46,6 +47,8 @@ def random_event(rng: random.Random) -> list[dict]:
             rule["min_suppliers"] = 2
         if rng.random() < 0.15:
             rule["max_suppliers"] = rng.randint(1, 2)
+        if rng.random() < 0.2:
+            rule["min_award_pct"] = rng.choice([15, 30, 45])
         for s in suppliers:
             row = {"part": part, "supplier": s, "demand": demand, "unit_cost": rng.randint(20, 60) / 4,
                    **rule, **everywhere[s]}
@@ -86,6 +89,7 @@ def legal(row: dict, qty: int) -> bool:
         return True
     return (
         qty >= row.get("moq", 1)
+        and qty * 100 >= row.get("min_award_pct", 0) * demand
         and qty <= row.get("capacity", demand)
         and qty * 100 <= row.get("share_max", 100) * demand
     )
@@ -226,8 +230,61 @@ class TestAgainstBruteForce(unittest.TestCase):
                     continue  # enough for the part, but the rules across parts still object
                 with self.subTest(seed=seed, fix=fix):
                     self.assertIsNotNone(fixed)
+                    if "tco" in fix:
+                        self.assertAlmostEqual(fixed["tco"], fix["tco"], places=6)
                     checked += 1
         self.assertGreater(checked, 10)
+
+    def test_lead_time_conflicts_list_every_way_out(self):
+        checked = 0
+        for seed in range(CASES):
+            rng = random.Random(seed)
+            rows = [{**r, "lead_time": rng.randint(10, 60), "max_lead_time": 40} for r in random_event(rng)]
+            self.solver.load_rows(rows)
+            report = self.solver.diagnose()
+            for fix in report.get("fixes_for_all", []):
+                if fix["constraint"] == "max_lead_time":
+                    fixed = self.solver.solve(changes=[{"max_lead_time": fix["enough"]}])
+                    self.assertAlmostEqual(fixed["tco"], fix["tco"], places=6)
+            if report["status"] != "portfolio_blocked":
+                continue
+            self.assertTrue(report["complete"])
+            found = {f["part"]: f for f in report["fixes"] if f["constraint"] == "max_lead_time"}
+            parts = {r["part"] for r in rows}
+            for part in [*parts, None]:
+                who = {"part": part} if part else {}
+                with self.subTest(seed=seed, part=part):
+                    dropped = self.solver.solve(changes=[{**who, "max_lead_time": None}])
+                    if len(parts) == 1 and part is None:
+                        continue  # one part: the same rule as the part's own
+                    self.assertEqual(dropped is not None, part in found)
+                    if part in found:
+                        enough = found[part]["enough"]
+                        fixed = self.solver.solve(changes=[{**who, "max_lead_time": enough}])
+                        self.assertAlmostEqual(fixed["tco"], found[part]["tco"], places=6)
+                        self.assertIsNone(self.solver.solve(changes=[{**who, "max_lead_time": enough - 1}]))
+                        checked += 1
+        self.assertGreater(checked, 3)
+
+    def test_keeping_the_award_is_priced_at_the_new_prices(self):
+        checked = 0
+        for seed in range(CASES // 2):
+            rows = random_event(random.Random(seed))
+            self.solver.load_rows(rows)
+            dearer = [{**r, "fixed_cost": r.get("fixed_cost", 0) + 3} if r["supplier"] == "A" else r for r in rows]
+            changes = [{"supplier": "A", "part": r["part"], "fixed_cost": r["fixed_cost"]}
+                       for r in dearer if r["supplier"] == "A"]
+            now, then = self.solver.compare_scenarios(
+                [{"name": "now", "changes": []}, {"name": "then", "changes": changes}], keep_award=True)["results"]
+            if now["status"] != "ok":
+                continue
+            got = {(a["part"], s["supplier"]): s["qty"] for a in now["allocations"] for s in a["suppliers"]}
+            award = [got.get((r["part"], r["supplier"]), 0) for r in rows]
+            with self.subTest(seed=seed):
+                self.assertAlmostEqual(then["kept_award_tco"], float(total_cost(dearer, award)), places=6)
+                self.assertGreaterEqual(then["kept_award_tco"], then["tco"] - 1e-6)
+                checked += 1
+        self.assertGreater(checked, 20)
 
     def test_a_winning_quote_is_exactly_where_winning_starts(self):
         checked = 0

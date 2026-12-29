@@ -26,6 +26,8 @@ LONGEST_NAME = 300
 #: Folders an agent may use, separated like PATH. Unset means any folder.
 FOLDERS = "P2CLPFD_ALLOWED_DIRS"
 READABLE = (".csv", ".tsv", ".xlsx", ".xlsm", ".json")
+#: The first line of every award written as CSV, for the same reason.
+AWARD_HEADER = "part,supplier,quantity,unit_cost,subtotal,one_off_cost"
 #: In every report, so that a report can be told from any other web page.
 REPORT_MARK = '<meta name="generator" content="P2CLPFD">'
 
@@ -78,7 +80,7 @@ def printable(text: str) -> str:
     return "".join(c for c in text if c in "\n\t" or unicodedata.category(c) not in ("Cc", "Cf", "Cs") or c in _JOINERS)
 
 
-def allowed_path(path: str, write: bool = False) -> str:
+def allowed_path(path: str, write: bool = False, kinds: tuple = (".html", ".htm")) -> str:
     """
     The real location of a file an agent asked for, if it may have it.
 
@@ -96,18 +98,19 @@ def allowed_path(path: str, write: bool = False) -> str:
         raise DataError(f"{FOLDERS} is set but names no folder, so no file can be used. Name one, or unset it")
     if folders and not any(real.is_relative_to(f) for f in folders):
         raise DataError(f"{path} is outside the folders this server may use, set in {FOLDERS}: {', '.join(folders)}")
-    kinds = (".html", ".htm") if write else READABLE
+    kinds = kinds if write else READABLE
     if real.suffix.lower() not in kinds:
         raise DataError(f"{path} is not a {' or '.join(kinds)} file, so it was not {'written' if write else 'read'}")
     if write and real.exists() and not _is_report(real):
-        raise DataError(f"{path} already exists and is not a P2CLPFD report, so it was not replaced. Choose another name")
+        raise DataError(f"{path} already exists and is not something P2CLPFD wrote, so it was not replaced. Choose another name")
     return str(real)
 
 
 def _is_report(file: Path) -> bool:
     try:
         with open(file, encoding="utf-8", errors="replace") as fh:
-            return REPORT_MARK in fh.read(1000)
+            start = fh.read(1000)
+            return start.startswith(AWARD_HEADER) if file.suffix.lower() == ".csv" else REPORT_MARK in start
     except OSError:
         return False
 

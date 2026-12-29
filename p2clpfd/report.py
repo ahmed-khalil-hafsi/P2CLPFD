@@ -18,7 +18,9 @@ for the buyer's side of the table only.
 from __future__ import annotations
 
 import datetime
+import csv
 import html
+import io
 import json
 import os
 from typing import Any, Optional
@@ -115,6 +117,11 @@ _RULES = {
         "they are.",
         "A 70% ceiling on part1's 250 units caps supplier2 at 175, and the "
         "remaining 75 go elsewhere even at a higher price.",
+    ),
+    "min_award": (
+        "smallest award on this part",
+        "Whoever is awarded any of this part gets at least this share of it, so a second source is a real one.",
+        "At 20% on part1's 250 units, no supplier can be given fewer than 50 of them.",
     ),
     "min_suppliers": (
         "minimum suppliers per part",
@@ -294,6 +301,21 @@ def _award_summary(solution: Optional[dict]) -> dict:
         "awarded": awarded,
         "adjustment": round(tco - awarded, 6),
     }
+
+
+def award_csv(solution: dict) -> str:
+    """The award as a table for a spreadsheet, one line per part and supplier."""
+    from .safety import AWARD_HEADER
+
+    out = io.StringIO()
+    out.write(AWARD_HEADER + "\n")
+    writer = csv.writer(out, lineterminator="\n")
+    for entry in solution["allocations"]:
+        for row in entry["suppliers"]:
+            # A name that starts like a formula would run as one in Excel.
+            names = ["'" + n if n[:1] in "=+-@" else n for n in (entry["part"], row["supplier"])]
+            writer.writerow([*names, row["qty"], row["unit_cost"], row["subtotal"], row["fixed_cost"]])
+    return out.getvalue()
 
 
 def build(

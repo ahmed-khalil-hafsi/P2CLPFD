@@ -13,8 +13,6 @@ rebates, portfolio caps and routes.
 seconds. Events with hundreds of parts, a cap that binds and a charge per award stop at a gap well under 0.01%. Stronger
 bounds for one-off costs would help both.
 
-**Suppliers in columns.** Many quote sheets have a column per supplier. Today they have to be turned into rows first.
-
 ## Rules for working on the engine
 
 - `python -m unittest discover -s tests -t .` includes a comparison with brute force. A new rule belongs in that

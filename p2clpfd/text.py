@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 #: Rules whose limit is a percentage rather than a quantity.
-SHARE_RULES = frozenset({"share_min", "share_max", "max_global_share", "max_route_share"})
+SHARE_RULES = frozenset({"share_min", "share_max", "max_global_share", "max_route_share", "min_award"})
 
 
 def money(value: Any) -> str:
@@ -50,6 +50,8 @@ def percent(value: Any) -> str:
 
 def limit(rule: str, value: Any) -> str:
     """A rule's limit in its own unit."""
+    if rule == "max_lead_time":
+        return f"{units(value)} days"
     return percent(value) if rule in SHARE_RULES else units(value)
 
 
@@ -72,7 +74,8 @@ def rule_name(row: dict) -> str:
         "route_capacity": f"the ceiling on route {route}",
         "max_route_share": f"the share cap on route {route}",
         "share_increment": f"the award steps on {part}",
-        "max_lead_time": f"the lead time limit on {part}",
+        "max_lead_time": f"the lead time limit on {part or 'every part'}",
+        "min_award": f"the smallest award allowed on {part}",
         "required_cert": f"the certificates required on {part}",
         "min_otif": "the on-time delivery minimum",
     }
@@ -90,6 +93,16 @@ def fix(row: dict) -> str:
     verb = "raise" if now is None or enough > now else "lower"
     was = "" if now is None else f" (now {limit(kind, now)})"
     return f"{verb} {name} to {limit(kind, enough)}{was}"
+
+
+def no_award_because(reason: dict) -> str:
+    """Why a what-if has no award, in a sentence or two."""
+    parts, said = reason["parts"], []
+    if parts:
+        said.append(f"{listed(parts, 5)} cannot be sourced under {'its' if len(parts) == 1 else 'their'} own rules.")
+    if reason["across_parts"]:
+        said.append("The limits across parts cannot all hold" + (" either." if parts else "."))
+    return "No award satisfies every rule. " + " ".join(said)
 
 
 def listed(items: list, most: int = 3, joiner: str = "and") -> str:

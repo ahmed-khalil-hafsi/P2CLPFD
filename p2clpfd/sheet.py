@@ -32,6 +32,8 @@ class Table:
     decimal_comma: bool = False
     source: str = "data"
     row_word: str = field(default="line")
+    #: Text in the file that is not in the table: (where it is, what it says).
+    aside: list[tuple[str, str]] = field(default_factory=list)
 
 
 def read(path: str, sheet: Optional[str] = None) -> Table:
@@ -134,10 +136,11 @@ _LOOK_FOR_HEADING = 20
 
 
 def _is_heading(cells: list[str]) -> bool:
-    """Does this line name both a part and a supplier column?"""
+    """Does this line name a part column, and a supplier column or enough others to be a table?"""
     from .model import canonical
 
-    return {"part", "supplier"} <= {canonical(c) for c in cells}
+    known = {canonical(c) for c in cells}
+    return "part" in known and ("supplier" in known or len([c for c in cells if c.strip()]) > 3)
 
 
 def _tabulate(lines: Iterable[tuple[int, list[str]]], source: str, word: str,
@@ -146,6 +149,7 @@ def _tabulate(lines: Iterable[tuple[int, list[str]]], source: str, word: str,
     if not lines:
         raise DataError(f"{source} is empty")
     top = next((i for i, (_, cells) in enumerate(lines[:_LOOK_FOR_HEADING]) if _is_heading(cells)), 0)
+    above = _as_text(cells for _, cells in lines[:top])
     lines = lines[top:]
     headings = [h.strip() for h in lines[0][1]]
     while headings and not headings[-1]:
@@ -163,7 +167,18 @@ def _tabulate(lines: Iterable[tuple[int, list[str]]], source: str, word: str,
     if not rows:
         raise DataError(f"{source} has a header but no rows")
     named = [h for h in headings if h]
-    return Table(named, rows, source=source, row_word=word)
+    return Table(named, rows, source=source, row_word=word,
+                 aside=[("above the table", above)] if above else [])
+
+
+#: Characters of a text outside the table that are passed on.
+_MOST_ASIDE = 2000
+
+
+def _as_text(lines: Iterable[list[str]]) -> str:
+    """Rows as the lines someone would read out."""
+    text = "\n".join(filter(None, (" | ".join(c.strip() for c in cells if c.strip()) for cells in lines)))
+    return text if len(text) <= _MOST_ASIDE else text[:_MOST_ASIDE].rstrip() + " ..."
 
 
 # ── Excel ─────────────────────────────────────────────────────────────────
@@ -178,24 +193,50 @@ _REL = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
 def _read_xlsx(file: Path, sheet: Optional[str]) -> Table:
     with zipfile.ZipFile(file) as book:
         names = set(book.namelist())
-        target, title = _pick_sheet(book, sheet)
+        (target, title), others = _pick_sheet(book, sheet)
         shared = _shared_strings(book) if "xl/sharedStrings.xml" in names else []
         percent = _percent_styles(book) if "xl/styles.xml" in names else set()
-        root = _xml(book, target)
+        lines = _sheet_lines(book, target, shared, percent, file.name)
+        aside = []
+        for path, name in others[:_MOST_SHEETS]:
+            try:
+                text = _as_text(cells for _, cells in _sheet_lines(book, path, shared, percent, name, _MOST_ASIDE))
+            except (DataError, *_UNREADABLE):
+                text = "(it could not be read)"  # not the sheet that was asked for
+            if text:
+                aside.append((f"on the sheet {name!r}", text))
+        if len(others) > _MOST_SHEETS:
+            aside.append((f"on {len(others) - _MOST_SHEETS} more sheets", "(they were not opened)"))
+    table = _tabulate(lines, f"{file.name} [{title}]", "row", strict=False)
+    table.aside += aside
+    return table
 
-    lines = []
-    built = 0
+
+#: Other sheets looked at for award rules.
+_MOST_SHEETS = 20
+
+
+def _sheet_lines(book: zipfile.ZipFile, target: str, shared: list[str], percent: set[int], name: str,
+                 enough: Optional[int] = None) -> list[tuple[int, list[str]]]:
+    """The rows of one sheet, or the first of them once they hold `enough` characters."""
+    root = _xml(book, target)
+    lines: list[tuple[int, list[str]]] = []
+    built = said = 0
     for row in root.iterfind(".//m:sheetData/m:row", _NS):
         cells: list[str] = []
         for cell in row.iterfind("m:c", _NS):
             column = _column_index(cell.get("r", ""), len(cells))
             cells += [""] * (column - len(cells))
-            cells.append(_xlsx_value(cell, shared, percent, file.name))
+            cells.append(_xlsx_value(cell, shared, percent, name))
         built += len(cells)
         if built > MOST_CELLS:
-            raise DataError(f"{file.name} spreads over more than {MOST_CELLS:,} cells. Save only the quotes, or save it as .csv.")
+            raise DataError(f"{name} spreads over more than {MOST_CELLS:,} cells. Save only the quotes, or save it as .csv.")
+        said += sum(map(len, cells))
+        if enough is not None and said > enough:
+            lines.append((0, cells))
+            break
         lines.append((int(row.get("r", len(lines) + 1)), cells))
-    return _tabulate(lines, f"{file.name} [{title}]", "row", strict=False)
+    return lines
 
 
 #: What a damaged or encrypted workbook raises on the way in.
@@ -221,7 +262,8 @@ def _xml(book: zipfile.ZipFile, name: str) -> ElementTree.Element:
     return ElementTree.fromstring(data)
 
 
-def _pick_sheet(book: zipfile.ZipFile, wanted: Optional[str]) -> tuple[str, str]:
+def _pick_sheet(book: zipfile.ZipFile, wanted: Optional[str]) -> tuple[tuple[str, str], list[tuple[str, str]]]:
+    """(path, title) of the sheet to read, and of the other visible ones."""
     root = _xml(book, "xl/workbook.xml")
     sheets = [
         (s.get("name", ""), s.get(_REL), s.get("state", "visible"))
@@ -234,13 +276,18 @@ def _pick_sheet(book: zipfile.ZipFile, wanted: Optional[str]) -> tuple[str, str]
             raise DataError(
                 f"no sheet called {wanted!r}. This file has: " + ", ".join(s[0] for s in sheets)
             )
-    title, rel_id, _ = visible[0]
-    rels = _xml(book, "xl/_rels/workbook.xml.rels")
-    for rel in rels:
-        if rel.get("Id") == rel_id:
-            target = rel.get("Target", "")
-            return (target.lstrip("/") if target.startswith("/") else f"xl/{target}"), title
-    raise KeyError(title)
+    rels = {
+        rel.get("Id"): rel.get("Target", "")
+        for rel in _xml(book, "xl/_rels/workbook.xml.rels")
+    }
+
+    def located(entry: tuple) -> tuple[str, str]:
+        target = rels[entry[1]]
+        return (target.lstrip("/") if target.startswith("/") else f"xl/{target}"), entry[0]
+
+    chosen = visible[0]
+    others = [located(s) for s in sheets if s is not chosen and s[2] == "visible" and "worksheet" in rels.get(s[1], "")]
+    return located(chosen), others
 
 
 def _shared_strings(book: zipfile.ZipFile) -> list[str]:

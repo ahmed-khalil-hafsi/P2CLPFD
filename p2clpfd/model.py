@@ -14,6 +14,7 @@ from __future__ import annotations
 import difflib
 import re
 import unicodedata
+from dataclasses import replace
 from fractions import Fraction
 from typing import Any, NamedTuple, Optional
 
@@ -40,7 +41,9 @@ COLUMNS: dict[str, Column] = {
     "supplier": Column("key", "name", "Supplier making the quote.",
                        ("vendor", "bidder", "manufacturer", "supplier_name", "vendor_name")),
     "demand": Column("part", "units", "Units of this part to buy. Repeat it on each of the part's rows, or fill it once.",
-                     ("quantity", "qty", "volume", "annual_volume", "annual_demand", "eau")),
+                     ("quantity", "qty", "volume", "annual_volume", "annual_demand", "annual_qty", "annual_quantity",
+                      "yearly_volume", "yearly_qty", "yearly_quantity", "total_qty", "total_quantity", "required_qty",
+                      "required_quantity", "order_qty", "order_quantity", "forecast", "eau")),
     "unit_cost": Column("pair", "money", "Quoted unit price. Decimals are fine.",
                         ("price", "unit_price", "cost", "quote", "bid", "quoted_price", "price_per_unit")),
     "tier_from": Column("pair", "units", "This row's price applies from this many units. Use one row per price break.",
@@ -50,7 +53,7 @@ COLUMNS: dict[str, Column] = {
     "capacity": Column("pair", "units", "Most this supplier can deliver of this part.",
                        ("max_qty", "max_quantity", "max_capacity", "annual_capacity")),
     "moq": Column("pair", "units", "Minimum order. The supplier gets nothing or at least this much.",
-                  ("min_order", "minimum_order", "min_order_qty", "min_order_quantity",
+                  ("min_order", "minimum_order", "min_order_qty", "min_order_quantity", "min_qty",
                    "minimum_order_qty", "minimum_order_quantity")),
     "share_min": Column("pair", "pct", "Least % of the part this supplier must win. Above 0 it guarantees them a place.",
                         ("min_share",)),
@@ -62,6 +65,8 @@ COLUMNS: dict[str, Column] = {
     "max_suppliers": Column("part", "count", "Split the part across at most this many suppliers."),
     "dual_source": Column("part", "flag", "yes means at least two suppliers.", ("dual_sourcing",)),
     "max_lead_time": Column("part", "days", "Suppliers slower than this are out."),
+    "min_award_pct": Column("part", "pct", "Whoever is awarded any of the part gets at least this % of it. With "
+                            "min_suppliers 2, it makes the second source a real one.", ("min_split_pct",)),
     "share_increment": Column("part", "pct", "Award in steps of this % of demand. Must divide 100.", ("award_step",)),
     "required_certs": Column("part", "names", "Certificates a supplier must hold, separated by semicolons.",
                              ("required_certifications",)),
@@ -92,7 +97,7 @@ _ALIASES = {alias: name for name, col in COLUMNS.items() for alias in col.aliase
 #: Column -> fact it is stored as, where the two differ.
 _FACT = {
     "unit_cost": "cost", "global_share_cap": "max_global_share", "route_share_cap": "max_route_share",
-    "noncost_adj": "noncost_adjustment", "route": "supplier_route",
+    "noncost_adj": "noncost_adjustment", "route": "supplier_route", "min_award_pct": "min_award",
 }
 
 #: Facts whose key starts with the part and then the supplier.
@@ -105,10 +110,10 @@ _SUPPLIER_AT = {n: 1 for n in (
 )} | {"share_min": 2, "share_max": 2}
 _PART_AT = {n: 2 for n in ("cost", "tier", "capacity", "moq", "fixed_cost", "lead_time", "period_capacity")} | {
     n: 1 for n in ("demand", "share_min", "share_max", "min_suppliers", "max_suppliers", "dual_source",
-                   "share_increment", "max_lead_time", "required_cert", "period_demand", "holding_cost")}
+                   "min_award", "share_increment", "max_lead_time", "required_cert", "period_demand", "holding_cost")}
 
 _MONEY_FACTS = {"cost", "tier", "fixed_cost", "noncost_adjustment", "logistics_cost", "holding_cost"}
-_PCT_FACTS = {"share_min", "share_max", "share_increment", "default_increment", "max_global_share", "fx_rate",
+_PCT_FACTS = {"min_award", "share_min", "share_max", "share_increment", "default_increment", "max_global_share", "fx_rate",
               "max_route_share", "otif", "min_otif"}
 
 
@@ -229,6 +234,8 @@ class Event:
         self.facts: dict[tuple, Any] = {}
         #: Things worth telling the user that do not stop the load.
         self.notes: list[dict] = []
+        #: What else the file says about a part: {"description": {part: "Valve body"}}.
+        self.labels: dict[str, dict[str, str]] = {}
 
     # ── reading ──
 
@@ -253,7 +260,7 @@ class Event:
 
     def copy(self) -> "Event":
         twin = Event()
-        twin.facts, twin.notes = dict(self.facts), list(self.notes)
+        twin.facts, twin.notes, twin.labels = dict(self.facts), list(self.notes), self.labels
         return twin
 
     # ── the engine's view ──
@@ -350,8 +357,31 @@ class Event:
             if (hit_s or supplier is None) and (hit_p or part is None):
                 del self.facts[key]
 
-    def note(self, message: str, severity: str = "warning") -> None:
-        self.notes.append({"kind": "input", "severity": severity, "message": message})
+    def rename(self, what: str, old: str, new: str) -> None:
+        """
+        Give a supplier or a part another name, joining it to one that has it.
+
+        Raises:
+            DataError: both names hold the same thing with different values.
+        """
+        at = _SUPPLIER_AT if what == "supplier" else _PART_AT
+        both = {(k[1], k[2]) for k in self.facts if k[0] in ("cost", "tier")}
+        mine = {p if what == "supplier" else s for s, p in both if old == (s if what == "supplier" else p)}
+        theirs = {p if what == "supplier" else s for s, p in both if new == (s if what == "supplier" else p)}
+        if mine & theirs:
+            raise DataError(f"{old} and {new} both have a quote for {sorted(mine & theirs)[0]}, so they cannot be "
+                            f"joined. Exclude one of the two quotes first")
+        renamed: dict[tuple, Any] = {}
+        for key, value in self.facts.items():
+            if at.get(key[0]) and key[at[key[0]]] == old:
+                key = tuple(new if i == at[key[0]] else k for i, k in enumerate(key))
+            if renamed.setdefault(key, value) != value:
+                raise DataError(f"{old} and {new} have different values for {key[0].replace('_', ' ')}. "
+                                f"Make them agree first")
+        self.facts = renamed
+
+    def note(self, message: str, severity: str = "warning", kind: str = "input", **detail: Any) -> None:
+        self.notes.append({"kind": kind, "severity": severity, "message": message, **detail})
 
 
 # ── from a table ──────────────────────────────────────────────────────────
@@ -365,7 +395,9 @@ def event_from_table(table: Table) -> Event:
         DataError: a cell cannot be read, or two rows contradict each other.
     """
     event = Event()
+    table = _one_row_per_quote(table, event)
     names = _match_headings(table, event)
+    _note_asides(table, event)
     seen: dict[tuple, tuple[Any, int]] = {}
     tiers: dict[tuple[str, str], dict[int, tuple[Fraction, int]]] = {}
     periods: dict[tuple, tuple[Any, int]] = {}
@@ -403,6 +435,9 @@ def event_from_table(table: Table) -> Event:
             continue
         if not part or not supplier:
             fail(line, f"the {'part' if not part else 'supplier'} is missing.")
+        for heading, text in cells.items():
+            if heading not in names and text.strip():
+                event.labels.setdefault(_key(heading), {}).setdefault(part, text.strip())
         _check_row(row, lambda message, line=line: fail(line, message))
 
         if "region" not in row and ("fx_rate" in row or "logistics_cost" in row):
@@ -456,7 +491,6 @@ def event_from_table(table: Table) -> Event:
         event.drop(part=part)
         event.note(f"{part} has a demand of zero, so it is left out.")
     _look_twice(event)
-    _look_alike(event)
     return event
 
 
@@ -480,6 +514,51 @@ _HARMLESS = {"description", "part_description", "part_name", "comment", "comment
              "currency", "uom", "unit", "category", "contact", "country", "date", "status", "incoterm", "incoterms"}
 
 
+_REMARKS = {"comment", "comments", "note", "notes", "remark", "remarks"}
+#: A remark that changes what the price means.
+_BASIS = re.compile(r"\b(per|pro|für|par|pour)\s+\d[\d.,]*|/\s*\d{2,}|\bper\s+(hundred|thousand|pair|set|dozen)\b|"
+                    r"\bprice (unit|basis)\b", re.I)
+
+
+#: What to do about such a remark, before and after someone has corrected the data.
+UNSETTLED = "It was not applied: if it changes the price, correct the price."
+SETTLED = "Check that the corrections cover it."
+
+
+def _note_remarks(table: Table, event: Event, heading: str) -> None:
+    """What the comments say. The solver cannot act on them, but a reader can."""
+    said: dict[str, int] = {}
+    whose: dict[int, list[str]] = {}
+    for line, cells in table.rows:
+        if cells.get(heading, "").strip():
+            said.setdefault(cells[heading].strip(), line)
+            named = [next((t.strip() for h, t in cells.items() if canonical(h) == who), "") for who in ("supplier", "part")]
+            # With a column per supplier, one remark is about the whole line.
+            whose[line] = named if whose.get(line, named) == named else ["", named[1]]
+    basis = {text: line for text, line in said.items() if _BASIS.search(text)}
+    for text, line in list(basis.items())[:5]:
+        event.note(f"{table.row_word.capitalize()} {line} ({' on '.join(filter(None, whose[line]))}) has the remark "
+                   f"{text!r}. {UNSETTLED}", kind="price_basis")
+    rest = [f"{text!r} ({table.row_word} {line})" for text, line in said.items() if text not in basis]
+    if rest:
+        more = f", and {len(rest) - 8} more" if len(rest) > 8 else ""
+        event.note(f"The column {heading!r} is for people, so nothing in it was applied. It says: "
+                   f"{', '.join(rest[:8])}{more}.", "info", kind="remarks")
+
+
+def _note_asides(table: Table, event: Event) -> None:
+    """Award rules often sit on a sheet of their own. Say so rather than miss them."""
+    for where, text in table.aside:
+        first = " ".join(text.split())
+        shown = first if len(first) <= 160 else first[:160].rsplit(" ", 1)[0] + " ..."
+        if where == "above the table":
+            event.note(f"The lines above the table were not applied. They say: {shown}", "info", kind="unread_text",
+                       where=where, text=text)
+        else:
+            event.note(f"There is more {where}, and none of it was applied. If it holds award rules, this answer "
+                       f"ignores them. It says: {shown}", kind="unread_sheet", where=where, text=text)
+
+
 def _match_headings(table: Table, event: Event) -> dict[str, str]:
     names: dict[str, str] = {}
     taken: dict[str, str] = {}
@@ -488,7 +567,9 @@ def _match_headings(table: Table, event: Event) -> dict[str, str]:
     # A column's own name beats another heading that merely means the same.
     for heading in sorted(table.headings, key=lambda h: exact[h] not in COLUMNS):
         column = canonical(heading)
-        if column is None:
+        if exact[heading] in _REMARKS:
+            _note_remarks(table, event, heading)
+        elif column is None:
             hint = "" if exact[heading] in _HARMLESS else closest(exact[heading], [*COLUMNS, *_ALIASES])
             event.note(f"The column {heading!r} is not one P2CLPFD uses, so it was ignored.{hint}",
                        "warning" if hint else "info")
@@ -498,14 +579,17 @@ def _match_headings(table: Table, event: Event) -> dict[str, str]:
             event.note(f"The column {heading!r} was ignored because {taken[column]!r} already gives {column}.")
         else:
             names[heading], taken[column] = column, heading
+    if "demand" not in taken:
+        event.note("No column says how many units of each part to buy, so nothing can be awarded. "
+                   "Name it demand or quantity.")
     missing = [c for c in ("part", "supplier") if c not in taken]
     if missing:
         raise DataError(
             f"{table.source} is not a sourcing file: it needs {' and '.join(missing)} "
             f"column{'s' if len(missing) > 1 else ''} (found: {', '.join(table.headings) or 'nothing'}). "
-            f"It needs one row per quote. If each supplier has a column of its own, turn those into rows first"
+            f"It needs one row per quote. A sheet with a column per supplier also works, if each heading is the supplier's name"
         )
-    shares = [h for h, c in names.items() if c in ("share_min", "share_max", "global_share_cap", "route_share_cap")]
+    shares = [h for h, c in names.items() if c in ("share_min", "share_max", "min_award_pct", "global_share_cap", "route_share_cap")]
     for heading in shares:
         values = [cells[heading] for _, cells in table.rows if cells.get(heading, "").strip()]
         try:
@@ -515,6 +599,84 @@ def _match_headings(table: Table, event: Event) -> dict[str, str]:
         if found and max(found) <= 1 and any(v.denominator != 1 for v in found):
             raise DataError(f"{table.source}: {heading} looks like fractions. Write 30 or 30%, not 0.3.")
     return names
+
+
+#: Headings that hold a price and are not a supplier.
+_NOT_A_SUPPLIER = re.compile(
+    r"\b(target|budget|current|old|new|last|previous|prior|baseline|estimated?|average|avg|mean|median|min|max|minimum|"
+    r"maximum|best|lowest|highest|total|sum|savings?|delta|diff|difference|variance|weight|spend|value|year|index|rank|"
+    r"20\d\d|should)\b", re.I)
+
+
+def _supplier_heading(heading: str) -> Optional[tuple[str, str]]:
+    """"Acme - Unit Price" as ("Acme", "unit_cost"), when it reads that way."""
+    words = heading.split()
+    for cut in range(1, len(words)):
+        for who, what in ((words[:cut], words[cut:]), (words[cut:], words[:cut])):
+            column = canonical(" ".join(what).strip(" -_:/|"))
+            name = " ".join(who).strip(" -_:/|()")
+            if name and column and COLUMNS[column].scope == "pair" and canonical(name) is None:
+                return name, column
+    return None
+
+
+def _one_row_per_quote(table: Table, event: Event) -> Table:
+    """
+    Turn a sheet with a column per supplier into one row per quote.
+
+    Only when there is no supplier column and at least two columns hold
+    prices under what can only be names. It is said out loud, because a
+    column that is not a supplier would win business.
+    """
+    if "supplier" in map(canonical, table.headings) or "part" not in map(canonical, table.headings):
+        return table
+    part_heading = next(h for h in table.headings if canonical(h) == "part")
+    owner: dict[str, tuple[str, str]] = {}
+    for heading in table.headings:
+        if canonical(heading) or _key(heading) in _HARMLESS or _NOT_A_SUPPLIER.search(heading):
+            continue
+        found = _supplier_heading(heading)
+        if not found:
+            values = [c[heading] for _, c in table.rows if c.get(heading, "").strip()]
+            if values and all(_is_price(v, table.decimal_comma) for v in values):
+                found = _UNIT.sub("", heading).strip(), "unit_cost"
+        if found:
+            owner[heading] = found
+    suppliers = list(dict.fromkeys(name for name, column in owner.values() if column == "unit_cost"))
+    if len(suppliers) < 2:
+        return table
+    owner = {h: o for h, o in owner.items() if o[0] in suppliers}
+    shared = [h for h in table.headings if h not in owner]
+    rows: list[tuple[int, dict[str, str]]] = []
+    for line, cells in table.rows:
+        common = {h: cells.get(h, "") for h in shared}
+        quotes: dict[str, dict[str, str]] = {}
+        for heading, (name, column) in owner.items():
+            if cells.get(heading, "").strip():
+                quotes.setdefault(name, {})[column] = cells[heading]
+        part = cells.get(part_heading, "").strip()
+        if not quotes or _TOTAL.match(part):
+            if part and not _TOTAL.match(part) and any(common[h].strip() for h in shared if canonical(h) == "demand"):
+                event.note(f"{table.row_word.capitalize()} {line} ({part}) has no price from anyone, so it was left out.")
+            else:
+                rows.append((line, {part_heading: part}))
+            continue
+        rows += [(line, {**common, "supplier": name, **quote}) for name, quote in quotes.items()]
+    skipped = [h for h in shared if canonical(h) is None and _NOT_A_SUPPLIER.search(h) and _key(h) not in _HARMLESS]
+    event.note(f"This file has a column per supplier. These were read as suppliers: {', '.join(suppliers)}."
+               + (f" These were not: {', '.join(skipped)}." if skipped else "") + " Check that this is right.",
+               kind="supplier_columns")
+    columns = list(dict.fromkeys(column for _, column in owner.values()))
+    return replace(table, headings=[*shared, "supplier", *columns], rows=rows)
+
+
+def _is_price(text: str, decimal_comma: bool) -> bool:
+    if _key(text) in _NO_BID:
+        return True
+    try:
+        return number(text, decimal_comma) >= 0
+    except ValueError:
+        return False
 
 
 def _one_currency(table: Table) -> None:
@@ -536,7 +698,7 @@ def _one_currency(table: Table) -> None:
 
 
 def _check_row(row: dict[str, Any], fail: Any) -> None:
-    for column in ("share_min", "share_max", "global_share_cap", "route_share_cap", "rebate_pct", "min_otif"):
+    for column in ("share_min", "share_max", "min_award_pct", "global_share_cap", "route_share_cap", "rebate_pct", "min_otif"):
         if row.get(column, 0) > 100:
             fail(f"{column} is {_show(row[column])}%, which is more than 100%.")
     step = row.get("share_increment")
@@ -582,21 +744,82 @@ def _finish_periods(event: Event, periods: dict, table: Table) -> None:
             event.facts[("capacity", supplier, part)] = sum(offers, Fraction(0))
 
 
-def _look_alike(event: Event) -> None:
-    """One company under two spellings is two suppliers here, each with a cap of its own."""
-    # Punctuation can tell two part numbers apart, but hardly ever two companies.
-    for what, names, ignored in (("supplier", event.suppliers, r"[\W_]+"), ("part", event.parts, r"\s+")):
-        spelled: dict[str, list[str]] = {}
-        for name in names:
-            spelled.setdefault(re.sub(ignored, "", unicodedata.normalize("NFKC", name).casefold()) or name, []).append(name)
-        for same in spelled.values():
-            if len(same) > 1:
-                event.note(f"{' and '.join(map(repr, same))} are read as different {what}s. If they are the same one, "
-                           f"spell them alike: limits and totals are counted for each spelling separately.")
-
-
 def _look_twice(event: Event) -> None:
     for key, value in event.facts.items():
         if key[0] == "fx_rate" and Fraction(1, 2) <= value <= 2:
             event.note(f"fx_rate for {key[1]} is {_show(value)}%, which makes prices about 100 times cheaper. "
                        f"It is a percentage: write {_show(value * 100)} for a rate of {_show(value)}.")
+
+
+# ── things only a second look finds ───────────────────────────────────────
+
+_LEGAL_FORM = {"ag", "as", "ab", "bv", "co", "corp", "gmbh", "inc", "kg", "limited", "llc", "ltd", "mbh", "nv", "oy",
+               "plc", "pte", "sa", "sarl", "sas", "se", "spa", "sro", "srl"}
+
+
+def _plain_name(name: str) -> str:
+    """A company's name without case, accents, punctuation and legal form."""
+    text = unicodedata.normalize("NFKD", name.casefold().replace("ß", "ss"))
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    words = re.findall(r"\w+", re.sub(r"(?<=\b\w)\.(?=\s?\w\b)|\.", "", text))
+    if len(words) > 1:
+        words = [w for w in words if w not in _LEGAL_FORM] or words
+    return "".join(words)
+
+
+def doubts(event: Event) -> list[dict]:
+    """
+    Values that are legal and probably wrong: one supplier under two names,
+    and prices far from everyone else's. Each is a warning, never a repair.
+    """
+    found: list[dict] = []
+
+    def doubt(kind: str, message: str) -> None:
+        found.append({"kind": kind, "severity": "warning", "message": message})
+
+    quoted: dict[str, set[str]] = {}
+    for supplier, part in event.quotes():
+        quoted.setdefault(supplier, set()).add(part)
+    # Punctuation can tell two part numbers apart, but hardly ever two companies.
+    for what, names in (("supplier", sorted(quoted)), ("part", event.parts)):
+        groups: dict[str, list[str]] = {}
+        for name in names:
+            groups.setdefault(_plain_name(name) if what == "supplier" else "".join(name.casefold().split()),
+                              []).append(name)
+        for same in groups.values():
+            if len(same) > 1:
+                doubt("same_name", f"{' and '.join(same)} look like one {what} under {len(same)} names, and were "
+                                   f"treated as {len(same)}. Limits on a {what} then miss part of its volume.")
+        if what == "supplier" and len(groups) <= 300:
+            keys = sorted(groups)
+            for i, a in enumerate(keys):
+                for b in difflib.get_close_matches(a, keys[i + 1:], n=1, cutoff=0.9) if len(a) > 5 else ():
+                    one, two = groups[a][0], groups[b][0]
+                    if not quoted[one] & quoted[two]:
+                        doubt("same_name", f"{one} and {two} may be one supplier spelled two ways. They were treated as two.")
+
+    prices: dict[str, dict[str, Fraction]] = {}
+    for key, value in event.facts.items():
+        if key[0] in ("cost", "tier"):
+            held = prices.setdefault(key[2], {})
+            held[key[1]] = max(value, held.get(key[1], value))
+    odd: list[str] = []
+    for part, quotes in sorted(prices.items()):
+        for supplier, value in quotes.items():
+            others = sorted(v for s, v in quotes.items() if s != supplier)
+            if not others or value <= 0 or len(others) == 1 and value < others[0]:
+                continue
+            middle = others[len(others) // 2]
+            far = 5 if len(others) > 1 else 20
+            if middle > 0 and not Fraction(1, far) < value / middle < far:
+                times = float(value / middle if value > middle else middle / value)
+                per = next((n for n in (100, 1000, 10) if n / 2 < times < n * 2), None)
+                way = "above" if value > middle else "below"
+                odd.append(f"{supplier} quotes {part} at {_show(value)}, about {times:,.0f} times {way} the other "
+                           f"quotes" + (f". It may be a price per {per:,} units" if per and way == "above" and per > 10 else "")
+                           + (". The others may be per larger units" if per and way == "below" and per > 10 else "") + ".")
+    for text in odd[:5]:
+        doubt("price_outlier", text)
+    if len(odd) > 5:
+        doubt("price_outlier", f"{len(odd) - 5} more quotes are at least 5 times above or below the others on their part.")
+    return found

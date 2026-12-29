@@ -8,7 +8,14 @@ A change names who it applies to and sets columns, exactly as a row would:
     {"part": "ABC", "dual_source": false}
     {"supplier": "TI", "exclude": true}
 
-``None`` (or "none") lifts a rule. "+10%" moves the current value; on a column
+    {"supplier": "TI Inc", "rename": "TI"}
+    {"where": {"Description": "Valve body"}, "min_suppliers": 2}
+
+``part`` can be a list, and ``where`` picks the parts whose row says so in
+any other column of the file.
+
+A rule on suppliers with no supplier named applies to all of them:
+``{"global_share_cap": 40}``. ``None`` (or "none") lifts a rule. "+10%" moves the current value; on a column
 that is itself a percentage it adds ten points. The same change can be typed
 as ``supplier=TI part=ABC unit_cost=+10%``.
 
@@ -52,6 +59,8 @@ def apply(event: Event, changes: Any) -> Event:
                 raise DataError(f"{one!r} is not a change. Example: {_EXAMPLE}")
             if _is_legacy(one):
                 _apply_legacy(result, one)
+            elif "where" in one or isinstance(one.get("part"), list):
+                _apply_to_group(result, one)
             else:
                 _apply_one(result, one)
     return result
@@ -90,9 +99,49 @@ def parse_text(text: str) -> list[dict]:
     return changes
 
 
+def _apply_to_group(event: Event, change: dict) -> None:
+    """One change on several parts: a list of names, or everything the file describes a certain way."""
+    rest = {k: v for k, v in change.items() if k not in ("where", "part")}
+    parts = change.get("part")
+    if "where" in change:
+        parts = [p for p in _matching(event, change["where"]) if parts is None or p in (
+            parts if isinstance(parts, list) else [parts])]
+    if not parts:
+        raise DataError(f"no part matches {change!r}")
+    supplier = _known(event, "supplier", rest.get("supplier"), rest)
+    if supplier and "unit_cost" not in rest and "price_breaks" not in rest:
+        # "No shafts from them" is about the shafts they quoted.
+        parts = [p for p in parts if event.quotes(supplier, _known(event, "part", p, {}))]
+        if not parts:
+            raise DataError(f"{supplier} has no quote on any of the parts in {change!r}")
+    for part in parts:
+        _apply_one(event, {**rest, "part": part})
+
+
+def _matching(event: Event, where: Any) -> list[str]:
+    if not isinstance(where, dict) or not where:
+        raise DataError(f'where must name a column and what it says, such as {{"Description": "Valve body"}}, not {where!r}')
+    found = set(event.parts)
+    for heading, wanted in where.items():
+        column = re.sub(r"[^a-z0-9]+", "_", str(heading).lower()).strip("_")
+        if column not in event.labels:
+            raise DataError(f"the file has no other column called {heading!r}.{closest(column, event.labels)}"
+                            + (f" It has: {', '.join(sorted(event.labels))}" if event.labels else ""))
+        said = event.labels[column]
+        words = {" ".join(str(w).split()).casefold() for w in (wanted if isinstance(wanted, list) else [wanted])}
+        hit = {p for p, text in said.items() if " ".join(text.split()).casefold() in words}
+        if not hit:
+            raise DataError(f"no part has {heading} {wanted!r}.{closest(str(wanted), set(said.values()))}")
+        found &= hit
+    return sorted(found)
+
+
 def _apply_one(event: Event, change: dict) -> None:
     fields: dict[str, Any] = {}
     exclude = False
+    if "rename" in change:
+        _rename(event, change)
+        return
     for name, value in change.items():
         if name == "exclude":
             exclude = parse_flag(value)
@@ -105,8 +154,7 @@ def _apply_one(event: Event, change: dict) -> None:
     if exclude:
         if supplier is None and part is None:
             raise DataError("exclude needs a supplier or a part")
-        if (supplier and part) and not event.quotes(supplier, part):
-            raise DataError(f"{supplier} has no quote on {part}, so excluding it changes nothing")
+        # Both names are known, so a pair without a quote is already out.
         event.drop(supplier, part)
         return
     if not fields:
@@ -114,6 +162,16 @@ def _apply_one(event: Event, change: dict) -> None:
     # A supplier's region has to be known before the region's rates.
     for column in sorted(fields, key=lambda c: COLUMNS[c].scope in ("region", "route")):
         _set(event, column, fields[column], supplier, part)
+
+
+def _rename(event: Event, change: dict) -> None:
+    who = [w for w in _WHO if change.get(w) is not None]
+    new = str(change["rename"] or "").strip()
+    if len(who) != 1 or len(change) != 2 or not new:
+        raise DataError(f'{change!r} is not a rename. Example: {{"supplier": "TI Inc", "rename": "TI"}}')
+    old = _known(event, who[0], change[who[0]], {})
+    if old != new:
+        event.rename(who[0], old, new)
 
 
 def parse_flag(value: Any) -> bool:
@@ -167,7 +225,9 @@ def _targets(event: Event, column: str, supplier: Optional[str], part: Optional[
         if part:
             raise DataError(f"{column} applies to a supplier across all parts. Leave the part out")
         if not supplier:
-            raise DataError(f"{column} needs a supplier")
+            if scope != "supplier" or column in ("region", "route"):
+                raise DataError(f"{column} needs a supplier")
+            return [(s, None) for s in event.suppliers if event.quotes(s)]
         if scope == "region" and ("region", supplier) not in event.facts:
             event.facts[("region", supplier)] = supplier
         if scope == "route" and ("supplier_route", supplier) not in event.facts:

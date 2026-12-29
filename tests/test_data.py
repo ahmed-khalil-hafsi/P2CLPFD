@@ -61,8 +61,68 @@ class TestReading(SolverCase):
         self.rejects(f"{HEAD},Currency\na,x,5,4,EUR\na,y,5,4,USD\n", "EUR", "USD")
         self.assertEqual(self.tco(f"{HEAD},Currency\na,x,5,€4,EUR\n"), 20)
 
-    def test_a_column_per_supplier_says_what_to_do(self):
-        self.rejects("part,demand,TI,CNS\na,5,4,3\n", "one row per quote")
+    def test_a_column_per_supplier(self):
+        text = (
+            "Bid tab 14,,,,,,,\nPart No,Annual Volume,Target Price,TI Price,CNS,Infineon - Unit Price,TI MOQ,Comments\n"
+            "A-1,1000,3.9,4.2,4.0,no bid,500,ok\nA-2,500,2,2.2,,2.1,,\nA-3,10,2,,,,,\nTOTAL,1510,,6,4,2,,\n"
+        )
+        self.assertEqual(self.tco(text), 5050)
+        self.assertEqual([q.get("moq") for q in self.solver.rules()["parts"][0]["quotes"] if q["supplier"] == "TI"], [500])
+        said = self.issue("supplier_columns")
+        self.assertIn("suppliers: TI, CNS, Infineon.", said)
+        self.assertIn("not: Target Price", said)
+        self.assertIn("A-3", " ".join(self.solver.data_warnings()))
+
+    def test_one_supplier_column_is_not_enough_to_guess_from(self):
+        self.rejects("part,demand,TI\na,5,4\n", "one row per quote")
+
+    def issue(self, kind):
+        return " ".join(i["message"] for i in self.solver.validate()["issues"] if i["kind"] == kind)
+
+    def test_one_supplier_under_two_names(self):
+        self.tco(f"{HEAD}\na,Kovo a.s.,5,4\nb,KOVO as,5,4\nb,Hübner GmbH,5,5\na,Huebner,5,5\n")
+        self.assertIn("KOVO as and Kovo a.s.", self.issue("same_name"))
+        self.tco(f"{HEAD}\na,Fonderie Rhone,5,4\nb,Fonderie Rhône SA,5,4\n")
+        self.assertIn("Rhône", self.issue("same_name"))
+        self.tco(f"{HEAD}\na,supplier1,5,4\na,supplier2,5,5\nb,supplier1,5,4\n")
+        self.assertEqual(self.issue("same_name"), "")
+
+    def test_a_price_far_from_the_others(self):
+        self.tco(f"{HEAD}\na,x,5,430\na,y,5,4.1\na,z,5,4.4\nb,x,5,1\nb,y,5,3\n")
+        self.assertIn("x quotes a at 430", self.issue("price_outlier"))
+        self.assertIn("per 100 units", self.issue("price_outlier"))
+        self.assertNotIn("quotes b", self.issue("price_outlier"))
+
+    def test_a_remark_that_changes_the_price(self):
+        self.tco(f"{HEAD},Comments\na,x,5,4,price per 100 pcs\na,y,5,4,valid until May\n")
+        self.assertIn("x on a", self.issue("price_basis"))
+        self.assertIn("'valid until May'", self.issue("remarks"))
+        self.tco("Item No,Annual Qty,A Corp,B Corp,Remarks\np,5,4,5,B is per 100 pcs\n")
+        self.assertIn("Line 2 (p) has", self.issue("price_basis"))
+
+    def test_a_rule_for_every_part_of_a_kind(self):
+        text = (f"{HEAD},Description\na,x,10,4,Valve body\na,y,10,5,valve  body\nb,x,10,4,Shaft\nb,y,10,5,Shaft\n"
+                "c,y,10,5,Shaft\n")
+        self.tco(text)
+        self.solver.correct([{"where": {"description": "Valve Body"}, "min_suppliers": 2, "min_award_pct": 30},
+                             {"supplier": "x", "where": {"Description": "Shaft"}, "exclude": True}])
+        self.assertEqual(self.solver.solve()["tco"], 7 * 4 + 3 * 5 + 50 + 50)
+        self.assertEqual(self.solver.solve(changes={"part": ["b", "c"], "demand": 20})["tco"], 43 + 200)
+        for change, said in (({"where": {"Descripton": "Shaft"}, "exclude": True}, "Did you mean description"),
+                             ({"where": {"Description": "Shafts"}, "exclude": True}, "Did you mean Shaft"),
+                             ({"where": "Shaft", "exclude": True}, "where must name")):
+            with self.subTest(change=change), self.assertRaisesRegex(DataError, said):
+                self.solver.correct(change)
+
+    def test_corrections_become_the_event(self):
+        self.tco(f"{HEAD}\na,TI,5,4\nb,TI Inc,5,4\nb,CNS,5,6\na,CNS,5,6\n")
+        self.solver.correct([{"supplier": "TI Inc", "rename": "TI"}, {"global_share_cap": 60}])
+        self.assertEqual(self.solver.solve()["tco"], 6 * 4 + 4 * 6)
+        self.assertEqual(self.issue("same_name"), "")
+        with self.assertRaisesRegex(DataError, "both have a quote for a"):
+            self.solver.correct({"supplier": "CNS", "rename": "TI"})
+        with self.assertRaisesRegex(DataError, "not a rename"):
+            self.solver.correct({"supplier": "CNS", "part": "a", "rename": "X"})
 
     def test_money_is_exact(self):
         self.assertEqual(self.tco(f"{HEAD}\na,x,3,0.1\nb,x,3,0.2\n"), 0.9)
@@ -129,16 +189,24 @@ class TestReading(SolverCase):
             path = os.path.join(folder, "quotes.xlsx")
             with zipfile.ZipFile(path, "w") as book:
                 book.writestr("xl/workbook.xml", f'<workbook xmlns="{main}" xmlns:r="{rel}"><sheets>'
-                              '<sheet name="Quotes" sheetId="1" r:id="rId1"/></sheets></workbook>')
+                              '<sheet name="Quotes" sheetId="1" r:id="rId1"/>'
+                              '<sheet name="Rules" sheetId="2" r:id="rId2"/></sheets></workbook>')
                 book.writestr("xl/_rels/workbook.xml.rels",
                               '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
                               f'<Relationship Id="rId1" Type="{rel}/worksheet" Target="worksheets/sheet1.xml"/>'
+                              f'<Relationship Id="rId2" Type="{rel}/worksheet" Target="worksheets/sheet2.xml"/>'
                               '</Relationships>')
                 book.writestr("xl/worksheets/sheet1.xml",
                               f'<worksheet xmlns="{main}"><sheetData>{body}</sheetData></worksheet>')
+                rule = text.format(r="A1", v="Nobody above 40% of volume")
+                book.writestr("xl/worksheets/sheet2.xml",
+                              f'<worksheet xmlns="{main}"><sheetData><row r="1">{rule}</row></sheetData></worksheet>')
             self.solver.load(path)
             self.assertEqual(self.solver.solve()["tco"], 42.5)
             self.assertEqual(self.solver.solve()["allocations"][0]["part"], "00123")
+            self.assertIn("Nobody above 40% of volume", self.solver.data_warnings()[0])
+            self.solver.correct({"global_share_cap": 100})
+            self.assertEqual(self.solver.data_warnings(), [])  # someone has read it
             with self.assertRaises(DataError):
                 self.solver.load(path, sheet="Nope")
 

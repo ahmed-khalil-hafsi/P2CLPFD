@@ -54,6 +54,7 @@ op(levers, Req, DL, Res) :- levers(Req, DL, Res).
 op(why, Req, DL, Res) :- why(Req, DL, Res).
 op(targets, Req, DL, Res) :- targets(Req, DL, Res).
 op(diagnose, _, DL, Res) :- diagnose(DL, Res).
+op(why_not, _, DL, Res) :- why_not(DL, Res).
 op(validate, _, _, Res) :- validate(Res).
 op(rules, _, _, Res) :- rules(Res).
 op(trace, Req, DL, Res) :- trace(Req, DL, Res).
@@ -117,6 +118,7 @@ plan_json(award(St,C,B,Award), _{status:St, tco:CJ, bound:BJ, plan:Rows}) :-
 unapplied(fixed_cost) :- once(( model:fixed_cost(_,_,F), F > 0 )).
 unapplied(share_min) :- once(( model:share_min(_,_,F), F > 0 )).
 unapplied(share_max) :- once(( model:share_max(_,_,F), F < 1000000 )).
+unapplied(min_award_pct) :- once(( model:min_award(_,F), F > 0 )).
 unapplied(supplier_count) :- once(( model:min_suppliers(_,N), N > 1 ; model:dual_source(_) ; model:max_suppliers(_,_) )).
 unapplied(share_increment) :- once(step_of(_, _)).
 
@@ -168,6 +170,9 @@ binding(A, b(share_min,S,P,Q,M)) :-
     model:demand(P,D), Q =:= -((-M*D) div 1000000).
 binding(A, b(moq,S,P,Q,M)) :-
     member(P-Ls, A), member(S-[_-Q], Ls), model:moq(S,P,M), M > 1, Q =:= M.
+binding(A, b(min_award,null,P,Q,M)) :-
+    member(P-Ls, A), model:min_award(P,M), M > 0, model:demand(P,D), D > 0,
+    Q is -((-M*D) div 1000000), Q < D, once(( member(_-[_-X], Ls), X =:= Q )).
 binding(A, b(min_suppliers,null,P,N,N)) :-
     member(P-Ls, A), min_count(P,N), N > 1, length(Ls,N).
 binding(A, b(max_suppliers,null,P,N,N)) :-
@@ -221,6 +226,7 @@ relax(b(route_capacity,R,_,_,C), St, N, [[set,route_capacity,R,N]]) :- up(C,St,N
 relax(b(moq,S,P,_,C), St, N, [[set,moq,S,P,N]]) :- down(C,St,N).
 relax(b(share_max,S,P,_,M), St, N, [[set,share_max,P,S,N]]) :- points(St,D), N is min(1000000,M+D).
 relax(b(share_min,S,P,_,M), St, N, [[set,share_min,P,S,N]]) :- points(St,D), N is max(0,M-D).
+relax(b(min_award,_,P,_,M), St, N, [[set,min_award,P,N]]) :- points(St,D), N is max(0,M-D).
 relax(b(max_global_share,S,_,_,M), St, N, [[set,max_global_share,S,N]]) :- points(St,D), N is min(1000000,M+D).
 relax(b(max_route_share,R,_,_,M), St, N, [[set,max_route_share,R,N]]) :- points(St,D), N is min(1000000,M+D).
 relax(b(min_suppliers,_,P,_,C), _, N, [[del,dual_source,P],[set,min_suppliers,P,N]]) :- N is C-1.
@@ -233,7 +239,7 @@ down(C, St, N) :- N is max(0, C - St).
 points(auto, 50000) :- !.
 points(_, 10000).
 
-share_rule(R) :- memberchk(R, [share_min,share_max,max_global_share,max_route_share]).
+share_rule(R) :- memberchk(R, [share_min,share_max,min_award,max_global_share,max_route_share]).
 limit_json(R, V, J) :- ( share_rule(R) -> pct(V,X), num(X,J) ; J = V ).
 
 rule_json(R, Who, P, J) :-
@@ -404,14 +410,16 @@ unq(J, V) :- ( is_dict(J) -> get_dict('$q', J, [N,D]), V is N rdiv D ; V = J ).
 %% ------------------------------------------------------------------ %%
 
 %! diagnose(+DL, -Res)
-%  Parts that fail on their own rules are explained part by part. If every
+%  Parts that fail on their own rules are explained part by part, with any
+%  rule on the whole event that would free all of them at once. If every
 %  part works alone, the conflict is in the rules that span parts. A rule
 %  is a fix if removing just that rule makes an award possible; then find
-%  how little it has to move.
+%  how little it has to move, and across parts also what the award then
+%  costs. Loosening a rule on one part can free the volume a rule across
+%  parts is short of, so those are tried as well.
 diagnose(DL, Res) :-
-    parts(Ps),
     snapshot(( patch_facts([[add,ignore_portfolio]]),
-        findall(P, ( member(P, Ps), \+ solvable([parts([P]),deadline(DL)]) ), Bad),
+        blocked(DL, Bad),
         length(Bad, NB),
         ( NB > 5 -> length(Show, 5), append(Show, _, Bad) ; Show = Bad ),
         findall(_{part:P, demand:D, max_supply:Sup, max_share_pct:ShJ, fixes:Fs},
@@ -420,14 +428,60 @@ diagnose(DL, Res) :-
                   fixes(P, [parts([P]),deadline(DL)], DL, Fs) ),
                 Blocked) )),
     (   Bad \== []
-    ->  Res = _{status:parts_blocked, blocked_parts:NB, parts:Blocked}
+    ->  fixes(null, [deadline(DL)], DL, Whole),
+        Res0 = _{status:parts_blocked, blocked_parts:NB, parts:Blocked, fixes_for_all:Whole},
+        (   across_too(Bad, DL)
+        ->  snapshot(( freed(Bad, Es), patch_facts(Es), fixes(null, [deadline(DL)], DL, Ks) )),
+            findall(K, ( member(K0, Ks), without_cost(K0, K) ), Then),
+            Res = Res0.put(across_parts_too, Then)
+        ;   Res = Res0 )
     ;   solvable([deadline(DL)])
     ->  Res = _{status:feasible}
-    ;   fixes(null, [deadline(DL)], DL, Fs),
-        Res = _{status:portfolio_blocked, fixes:Fs}
+    ;   fixes(null, [deadline(DL)], DL, Fs0),
+        fixes(any, [deadline(DL)], DL, Fs1),
+        append(Fs0, Fs1, Fs),
+        get_time(T), ( T < DL -> All = true ; All = false ),
+        Res = _{status:portfolio_blocked, fixes:Fs, complete:All}
     ).
 
 solvable(Opts) :- solve_model(Opts, award(_,_,_,_)).
+
+%  The parts that their own rules make impossible.
+blocked(DL, Bad) :-
+    parts(Ps),
+    findall(P, ( member(P, Ps), \+ solvable([parts([P]),deadline(DL)]) ), Bad).
+
+%  The limits across parts fail as well, even if the blocked parts were
+%  excused from every rule of their own. Without this, someone could make
+%  every exception those parts need and still have no award.
+across_too(Bad, DL) :-
+    freed(Bad, Es),
+    snapshot(( patch_facts([[add,ignore_portfolio]|Es]), solvable([deadline(DL)]) )),
+    snapshot(( patch_facts(Es), solve_model([deadline(DL)], infeasible) )).
+
+freed(Bad, Es) :-
+    findall(E, ( member(P, Bad), own_rule(P, E) ), Es).
+
+own_rule(P, [del,capacity,'*',P,'*']).
+own_rule(P, [del,moq,'*',P,'*']).
+own_rule(P, [del,share_max,P,'*','*']).
+own_rule(P, [del,share_min,P,'*','*']).
+own_rule(P, [del,min_suppliers,P,'*']).
+own_rule(P, [del,dual_source,P]).
+own_rule(P, [del,max_suppliers,P,'*']).
+own_rule(P, [del,share_increment,P,'*']).
+own_rule(P, [del,max_lead_time,P,'*']).
+own_rule(P, [del,min_award,P,'*']).
+own_rule(P, [del,required_cert,P,'*']).
+
+%  With those parts excused the total is too low to quote.
+without_cost(J0, J) :- ( del_dict(tco, J0, _, J) -> true ; J = J0 ).
+
+%  Only the reason, for a what-if that has no award.
+why_not(DL, Res) :-
+    snapshot(( patch_facts([[add,ignore_portfolio]]), blocked(DL, Bad) )),
+    ( Bad \== [], \+ across_too(Bad, DL) -> Across = false ; Across = true ),
+    Res = _{parts:Bad, across_parts:Across}.
 
 max_supply(P, Sup) :-
     model:demand(P,D),
@@ -439,13 +493,32 @@ fixes(P, Opts, DL, Fs) :-
                  get_time(T), T < DL,
                  snapshot(( patch_facts(Es), solve_model(Opts, award(_,_,_,_)) )),
                  least_move(Move, Opts, DL, New),
+                 fix_cost(P, Es, Move, New, Opts, Tco),
                  rule_json(Rule, Who, On, J0),
                  ( Lim == null -> LJ = null ; limit_json(Rule, Lim, LJ) ),
                  ( New == null -> NJ = null ; limit_json(Rule, New, NJ) ),
-                 J = J0.put(_{limit:LJ, enough:NJ}) ), Fs).
+                 J = J0.put(_{limit:LJ, enough:NJ}).put(Tco) ), Fs).
+
+%  Only an award for the whole event has a cost worth quoting.
+fix_cost(P, Es0, Move, New, Opts, Tco) :-
+    (   memberchk(P, [null,any]),
+        ( New == null -> Es = Es0 ; Move = move(_,_,Fact), moved(Fact, New, Es) ),
+        snapshot(( patch_facts(Es), solve_model(Opts, award(_,C,_,_)) ))
+    ->  mnum(C, CJ), Tco = _{tco:CJ}
+    ;   Tco = _{}
+    ).
+
+%  The edits that set a rule to a new limit. A lead time on every part is one
+%  decision, so it moves as one; parts that allow more already keep it.
+moved([max_lead_time], V, Es) :- !,
+    findall([set,max_lead_time,P,V], ( model:max_lead_time(P,X), X < V ), Es).
+moved(Fact, V, [E]) :- append([set|Fact], [V], E).
 
 %  removable(Part, Rule, Who, Part, Limit, EditsThatRemoveIt, Move)
 %  Move = move(From, To, Fact) with the new value as Fact's last argument.
+removable(any, Rule, Who, On, Lim, Es, Move) :-
+    !, parts(Ps), member(P, Ps),
+    removable(P, Rule, Who, On, Lim, Es, Move), Rule \== min_otif.
 removable(P, capacity, S, P, C, [[del,capacity,S,P,'*']], move(C,D,[capacity,S,P])) :-
     P \== null, model:capacity(S,P,C), quoted(S,P), model:demand(P,D), C < D.
 removable(P, moq, S, P, M, [[del,moq,S,P,'*']], move(M,0,[moq,S,P])) :-
@@ -460,12 +533,19 @@ removable(P, max_suppliers, null, P, N, [[del,max_suppliers,P,'*']], none) :-
     P \== null, model:max_suppliers(P,N).
 removable(P, share_increment, null, P, X, [[del,share_increment,P,'*'],[del,default_increment,'*']], none) :-
     P \== null, step_of(P,X).
-removable(P, max_lead_time, null, P, X, [[del,max_lead_time,P,'*']], none) :-
-    P \== null, model:max_lead_time(P,X).
+removable(P, max_lead_time, null, P, X, [[del,max_lead_time,P,'*']], Move) :-
+    P \== null, model:max_lead_time(P,X), slowest(P, X, Move, [max_lead_time,P]).
+removable(P, min_award, null, P, M, [[del,min_award,P,'*']], move(M,0,[min_award,P])) :-
+    P \== null, model:min_award(P,M), M > 0.
 removable(P, required_cert, null, P, C, [[del,required_cert,P,C]], none) :-
     P \== null, model:required_cert(P,C).
 removable(P, min_otif, null, null, X, [[del,min_otif,'*']], none) :-
     P \== null, model:min_otif(X).
+removable(null, max_lead_time, null, null, X, [[del,max_lead_time,'*','*']], Move) :-
+    findall(D, model:max_lead_time(_,D), Ds), Ds = [_,_|_], min_list(Ds, X),
+    slowest(_, X, Move, [max_lead_time]).
+removable(null, min_otif, null, null, X, [[del,min_otif,'*']], none) :-
+    model:min_otif(X).
 removable(null, global_capacity, S, null, C, [[del,global_capacity,S,'*']], move(C,T,[global_capacity,S])) :-
     model:global_capacity(S,C), total_demand(T), C < T.
 removable(null, max_global_share, S, null, C, [[del,max_global_share,S,'*']], move(C,1000000,[max_global_share,S])) :-
@@ -474,6 +554,15 @@ removable(null, route_capacity, R, null, C, [[del,route_capacity,R,'*']], move(C
     model:route_capacity(R,C), total_demand(T), C < T.
 removable(null, max_route_share, R, null, C, [[del,max_route_share,R,'*']], move(C,1000000,[max_route_share,R])) :-
     model:max_route_share(R,C), C < 1000000.
+
+%  A lead time limit need not go past the slowest quote. A supplier who gave
+%  no lead time stays out at any limit, so then the rule itself has to go.
+slowest(P, X, Move, Fact) :-
+    findall(L, ( model:lead_time(S,P,L), quoted(S,P) ), Ls),
+    (   \+ ( ( nonvar(P) -> true ; parts(Ps), member(P,Ps) ), cost_pair(S1,P), \+ model:lead_time(S1,P,_) ),
+        Ls = [_|_], max_list(Ls, M), M > X
+    ->  Move = move(X,M,Fact)
+    ;   Move = none ).
 
 %  Smallest change that works, by bisection. Percentages move in tenths of
 %  a point: nobody negotiates finer than that.
@@ -489,8 +578,8 @@ bisect(_, Bad, Good, _, _, _, _, Good) :- abs(Good-Bad) =< 1, !.
 bisect(_, _, Good, _, _, _, DL, Good) :- get_time(T), T >= DL, !.
 bisect(I, Bad, Good, G, Fact, Opts, DL, X) :-
     Mid is (Bad+Good) // 2, V is Mid*G, I1 is I-1,
-    append([set|Fact], [V], E),
-    (   snapshot(( patch_facts([E]), solvable(Opts) ))
+    moved(Fact, V, Es),
+    (   snapshot(( patch_facts(Es), solvable(Opts) ))
     ->  bisect(I1, Bad, Mid, G, Fact, Opts, DL, X)
     ;   bisect(I1, Mid, Good, G, Fact, Opts, DL, X)
     ).
@@ -587,6 +676,7 @@ part_rules(P, J) :-
     findall(K-V, part_rule(P,K,V), KV),
     dict_pairs(J, _, [part-P, demand-D, min_suppliers-N, quotes-Qs|KV]).
 part_rule(P, max_suppliers, N) :- model:max_suppliers(P,N).
+part_rule(P, min_award_pct, V) :- model:min_award(P,X), X > 0, pnum(X,V).
 part_rule(P, dual_source, true) :- model:dual_source(P).
 part_rule(P, award_step_pct, V) :- step_of(P,X), pnum(X,V).
 part_rule(P, max_lead_time_days, N) :- model:max_lead_time(P,N).
@@ -664,7 +754,8 @@ narrow(capacity, v(P,S,Z,L,H), v(P,S,Z,L,H1)) :- !, ( model:capacity(S,P,C) -> H
 narrow(moq, v(P,S,Z,L,H), v(P,S,Z,L1,H)) :- !, ( model:moq(S,P,M) -> L1 is max(L,M) ; L1 = L ).
 narrow(shares, v(P,S,Z,L,H), v(P,S,Z1,L1,H1)) :- !,
     model:demand(P,D),
-    ( model:share_min(P,S,A), A > 0 -> L1 is max(L,-((-A*D) div 1000000)), Z1 = false ; L1 = L, Z1 = Z ),
+    ( model:min_award(P,W) -> L0 is max(L,-((-W*D) div 1000000)) ; L0 = L ),
+    ( model:share_min(P,S,A), A > 0 -> L1 is max(L0,-((-A*D) div 1000000)), Z1 = false ; L1 = L0, Z1 = Z ),
     ( model:share_max(P,S,B) -> H1 is min(H,(B*D)//1000000) ; H1 = H ).
 narrow(_, V, V).
 

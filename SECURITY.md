@@ -25,14 +25,15 @@ A quote file is written by a supplier, so it is treated as untrusted.
 | A small Excel file that unpacks to gigabytes, or a file over 100 MB | Refused. Unpacked size is counted while reading. |
 | XML entity attacks, external entities | Any XML that declares a document type is refused. |
 | Macros and formulas | Never run. Only stored values are read. |
-| A supplier spelled with hidden characters, to get around a cap | Hidden characters are removed, so it is the same supplier. Similar spellings are reported by `validate`. |
+| A supplier spelled with hidden characters, to get around a cap | Hidden characters are removed, so it is the same supplier. Similar spellings are reported with the advice, by `validate` and in every reply to an agent. |
 | Escape codes that rewrite your terminal, HTML in a name | Removed, and escaped. Reports hold no scripts and forbid loading anything. |
 | Text that reaches Prolog as code | Quotes travel as JSON data. No text from a file is ever parsed as Prolog. |
 
 An agent can be misled by text it reads, so the MCP server is limited whatever it is asked:
 
 - It opens only `.csv`, `.tsv`, `.xlsx`, `.xlsm` and `.json` files.
-- It writes only `.html` files, and replaces an existing one only if that is a P2CLPFD report.
+- It writes only `.html` reports and `.csv` award lists. It replaces an existing file only if that is a P2CLPFD report,
+  or a list that starts with the heading line P2CLPFD writes.
 - With `P2CLPFD_ALLOWED_DIRS` set to one or more folders, separated as in `PATH`, it does neither outside them. Links are
   followed before this is judged.
 - It speaks over standard input and output. It opens no port and runs no command you give it.

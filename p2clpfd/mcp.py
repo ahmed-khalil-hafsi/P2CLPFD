@@ -22,7 +22,7 @@ from .errors import P2CLPFDError
 from .model import COLUMNS
 from .safety import allowed_path, clean_name, write_whole
 from .solver import DEFAULT_TIME_LIMIT, Solver
-from .text import fix, money, proof
+from .text import fix, money, no_award_because, proof, share
 
 MODERN = "2026-07-28"
 LEGACY = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -34,13 +34,17 @@ CAPABILITIES = {"tools": {}, "resources": {}}
 
 INSTRUCTIONS = """\
 P2CLPFD finds the cheapest way to split purchases across suppliers under sourcing rules, and proves it. \
-Give any tool the user's quote file, or the quotes themselves as rows. Start with get_advice. \
-If no award is possible, diagnose says what would fix it. Before acting on data you typed or converted yourself, \
-call read_rules and confirm the rules with the user. Quote say_to_user sentences as they are, and never estimate \
+Give any tool the user's quote file. Start with get_advice. Put rules the user told you, or that sit elsewhere in \
+the file, and fixes to the data into corrections, and pass the same corrections on every call. \
+Never treat an answer with data_warnings as final: settle them first. \
+If no award is possible, diagnose lists the ways out and what each costs. Call read_rules to confirm the rules with \
+the user before they act. Quote say_to_user sentences as they are, and never estimate \
 a cost, saving or winning price: ask a tool for it."""
 
 #: Parts listed in one reply before the rest are summarised.
 MOST_PARTS = 40
+MOST_FIXES = 12
+MOST_MOVES = 6
 
 # ── tools ─────────────────────────────────────────────────────────────────
 
@@ -77,7 +81,26 @@ _CHANGES = {
         '{"supplier": "TI", "unit_cost": "+10%"} moves every TI price; add "part" for one quote. '
         '{"supplier": "TI", "part": "ABC", "capacity": 500} sets a value and null lifts the rule. '
         '{"part": "ABC", "dual_source": false}. {"supplier": "TI", "exclude": true} drops a supplier. '
+        '{"global_share_cap": null} lifts the cap on every supplier. '
         'A supplier, part and unit_cost not in the data add a new quote.'
+    ),
+}
+
+
+_CORRECTIONS = {**_CHANGES, "description": "Fixes and extra rules, applied first. Same form everywhere: see get_advice."}
+_CORRECTIONS_IN_FULL = {
+    **_CHANGES,
+    "description": (
+        "Fixes to the data and rules it leaves out, applied before the question is answered, so there is no need to "
+        "retype a file. Pass the same list on every call about this event. Each names who it is about and sets columns: "
+        '{"supplier": "Acme Inc.", "rename": "Acme"} joins two spellings. '
+        '{"supplier": "TI", "part": "ABC", "unit_cost": 0.42} replaces a price. '
+        '{"global_share_cap": 40} caps every supplier at 40% of units; name a supplier to cap one. '
+        '{"part": "ABC", "min_suppliers": 2, "min_award_pct": 20} splits a part with at least 20% each. '
+        '{"where": {"Description": "Valve body"}, "min_suppliers": 2} does so for every part whose row says that in '
+        'another column of the file; part can also be a list. '
+        '{"supplier": "TI", "where": {"Description": "Shaft"}, "exclude": true} bars a supplier from a group. '
+        '{"supplier": "TI", "lead_time": 35} and {"max_lead_time": 45} apply to every part. null lifts a rule.'
     ),
 }
 
@@ -85,7 +108,7 @@ _CHANGES = {
 def _schema(properties: dict, *required: str, solves: bool = True) -> dict:
     return {
         "type": "object",
-        "properties": {**_DATA, **properties, **(_LIMITS if solves else {})},
+        "properties": {**_DATA, "corrections": _CORRECTIONS, **properties, **(_LIMITS if solves else {})},
         "required": list(required),
         "additionalProperties": False,
     }
@@ -100,6 +123,7 @@ _STEP = {
     "description": "Loosen quantities by this many units and percentages by one point. Left out, quantities "
                    "move by a tenth and percentages by five points.",
 }
+_CHANGES_IN_SHORT = {**_CHANGES, "description": "What to change first, in the form compare_scenarios describes."}
 _SCENARIOS = {
     "type": "array", "minItems": 1,
     "items": {
@@ -123,7 +147,7 @@ TOOLS = [
         "is sound, where supply risk sits, which rule or quote is worth negotiating. Returns a verdict, ranked "
         "findings with ready-to-quote say_to_user sentences, and spend per supplier. If no award is possible, it "
         "says which rule to move and how far.",
-        _schema({}),
+        _schema({"corrections": _CORRECTIONS_IN_FULL}),
     ),
     _tool(
         "solve_allocation", "Cheapest award",
@@ -132,15 +156,17 @@ TOOLS = [
         "the user wants to know what to do.",
         _schema({
             "max_cost": {"type": "number", "description": "A budget. Reports over_budget if the cheapest award exceeds it."},
-            "changes": _CHANGES,
+            "changes": _CHANGES_IN_SHORT,
             "parts": {"type": "array", "items": {"type": "string"},
-                      "description": "Only list these parts. The whole event is still solved together."},
+                      "description": f"Only list these parts. The whole event is still solved together. Without it, the first "
+                                     f"{MOST_PARTS} are listed: use write_award for a complete list."},
         }),
     ),
     _tool(
         "explain_supplier", "Why this supplier?",
         "Answers 'why did X lose?' and 'what if we gave X more?'. Says whether a rule or the price kept them out, the "
-        "quote at which they would start to win, and the exact extra cost of giving them a set share.",
+        "quote at which they would start to win and how much they would then win, and the exact extra cost of giving "
+        "them a set share.",
         _schema({
             **_WHO,
             "share_pct": {"type": "number", "exclusiveMinimum": 0, "maximum": 100,
@@ -159,29 +185,34 @@ TOOLS = [
     ),
     _tool(
         "analyze_sensitivity", "What each rule costs",
-        "Answers 'which of our rules cost money?'. Loosens each rule the award is pressed against, solves again and "
-        "returns the exact saving, largest first. A saving of 0 means it is not worth raising.",
+        "Answers 'which of our rules cost money?'. Loosens each rule the award is pressed against by one step, solves "
+        "again and returns the exact saving, largest first. A saving of 0 means it is not worth raising. For what a "
+        "rule costs in full, use compare_scenarios and set it to null.",
         _schema({"step": _STEP}),
     ),
     _tool(
         "compare_scenarios", "What if",
-        "Answers 'what if?'. Solves each scenario in full and reports its cost against the event as it is. The data "
-        "itself is never changed. Set include_awards to see the quantities too.",
+        "Answers 'what if?'. Solves each scenario in full and reports its cost against the event as it is, each "
+        "supplier's share of units and of spend, which parts change hands, and kept_award_tco: what today's award would cost if you did not "
+        "react. Use it for price changes, dropping a supplier, a new rule, or a rule set to null to see what it costs. "
+        "The data itself is never changed. Set include_awards to see the quantities too.",
         _schema({"scenarios": _SCENARIOS,
                  "include_awards": {"type": "boolean", "description": "Also return each scenario's quantities."}},
                 "scenarios"),
     ),
     _tool(
         "diagnose", "Why is no award possible?",
-        "When the rules conflict, finds every single change that would make an award possible, with the smallest "
-        "amount it has to move.",
+        "When the rules conflict, finds the single changes that would make an award possible, with the smallest amount "
+        "each has to move. When the conflict is across parts, each also has the total cost of the award it allows, "
+        "cheapest first. To test a rule the file does not have, such as a lead time limit, add it in corrections.",
         _schema({}),
     ),
     _tool(
         "validate_data", "Check the data",
         "Finds problems before anyone trusts a number: columns that were not recognised, capacity below demand, "
-        "minimum orders nobody can meet, shares that cannot add up, parts without quotes. On status error, fix the "
-        "data first.",
+        "text on other sheets and in comments, one supplier spelled two ways, prices far from the others, minimum "
+        "orders nobody can meet, parts without quotes. On status error, fix the data first. On warning, settle each "
+        "one with corrections or with the user.",
         _schema({}, solves=False),
     ),
     _tool(
@@ -204,6 +235,23 @@ TOOLS = [
         _schema({"parts": {"type": "array", "items": {"type": "string"}, "description": "Only these parts."}}),
     ),
     _tool(
+        "write_award", "Save the award as CSV",
+        "Writes the complete award to a .csv file, one line per part and supplier with quantity and cost. Use it for "
+        "any list of who gets what that has to be complete, instead of copying quantities out of a reply.",
+        {
+            "type": "object",
+            "properties": {
+                **_DATA, "corrections": _CORRECTIONS, "changes": _CHANGES_IN_SHORT,
+                "output_path": {"type": "string", "description": "Absolute path of the .csv file to write."},
+                "overwrite": {"type": "boolean", "description": "Replace an award written earlier. Default false."},
+                **_LIMITS,
+            },
+            "required": ["output_path"],
+            "additionalProperties": False,
+        },
+        readOnlyHint=False,
+    ),
+    _tool(
         "write_report", "Write the decision up",
         "Writes one self-contained HTML file with the verdict, award, negotiation agenda, what-ifs and reasoning, "
         "stamped with the source file's checksum. Use it when the answer has to be sent, kept or defended. Needs a "
@@ -212,6 +260,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "file": _DATA["file"],
+                "corrections": _CORRECTIONS,
                 "output_path": {"type": "string", "description": "Absolute path of the .html file to write."},
                 "overwrite": {"type": "boolean", "description": "Replace the file if it exists. Default false."},
                 "scenarios": _SCENARIOS,
@@ -251,6 +300,8 @@ def _load(args: dict) -> Solver:
         _solver.load_rows(args["rows"])
     else:
         _solver.load_text(args["csv_text"])
+    if args.get("corrections"):
+        _solver.correct(args["corrections"])
     _solver.time_limit = float(args.get("time_limit") or DEFAULT_TIME_LIMIT)
     _solver.set_award_grid(args.get("increment_pct"))
     return _solver
@@ -277,11 +328,16 @@ def _brief(award: dict, parts: Optional[list] = None) -> dict:
         missing = set(parts) - {a["part"] for a in listed}
         if missing:
             raise ToolError(f"no such part: {', '.join(sorted(missing))}")
-    out = {**award, "allocations": listed[:MOST_PARTS], "proof": proof(award)}
-    if len(listed) > MOST_PARTS:
-        out["parts_not_listed"] = len(listed) - MOST_PARTS
-        out["next"] = "Pass parts to see particular ones, or write_report for all of them."
-    return out
+    if parts or len(listed) <= MOST_PARTS:
+        return {**award, "allocations": listed, "proof": proof(award)}
+    # First in the reply, so that nobody takes the list for all of it.
+    hidden = len(listed) - MOST_PARTS
+    return {"incomplete": f"Only {MOST_PARTS} of {len(listed)} parts are listed, so {hidden} are missing here. "
+                          f"write_award saves all of them, and parts shows particular ones.",
+            "parts_not_listed": hidden, **award, "allocations": listed[:MOST_PARTS], "proof": proof(award)}
+
+
+_SAID = ("unread_text", "unread_sheet", "remarks", "price_basis")
 
 
 def _get_advice(args: dict) -> dict:
@@ -289,12 +345,19 @@ def _get_advice(args: dict) -> dict:
 
     full = _load(args).assess()
     out = dict(full["advice"])
+    # Settled or not, what people wrote in the file belongs in the answer.
+    said = [n["message"] if "text" not in n else f"{n['where']}: {n['text']}" for n in full["validation"]["issues"]
+            if n["kind"] in _SAID and n["severity"] == "info"]
+    if said:
+        out["notes_in_file"] = said
     for finding in out["findings"]:
         if len(json.dumps(finding["detail"])) > 2000:
             finding["detail"] = {"omitted": "too long to list here"}
     if full["solution"]:
         summary = _award_summary(full["solution"])
         out.update(status="ok", proof=proof(full["solution"]), spend_by_supplier=summary["suppliers"][:MOST_PARTS])
+        if any(f["kind"] in ("data_suspect", "data_unfit") for f in out["findings"]):
+            out["proof"] += " That holds for the data as it was read, so settle the data findings first."
     else:
         out["status"] = "timed_out" if full["timed_out"] else "infeasible"
     return out
@@ -320,7 +383,10 @@ def _explain_supplier(args: dict) -> dict:
     answer = _load(args).why(args["supplier"], args["part"], share_pct=args.get("share_pct"), qty=args.get("qty"))
     if answer["status"] == "infeasible":
         return dict(_NO_AWARD)
-    return {**answer, "say_to_user": " ".join(_render_why(answer, args["supplier"], args["part"]).split("\n")).strip()}
+    out = {**answer, "say_to_user": " ".join(_render_why(answer, args["supplier"], args["part"]).split("\n")).strip()}
+    if answer.get("winning_quote") and not answer.get("awarded"):
+        out.update(_solver.at_winning_quote(args["supplier"], args["part"], answer["winning_quote"]))
+    return out
 
 
 def _price_targets(args: dict) -> dict:
@@ -341,22 +407,69 @@ def _analyze_sensitivity(args: dict) -> dict:
 
 def _compare_scenarios(args: dict) -> dict:
     base = [{"name": "as it is", "changes": []}]
-    report = _load(args).compare_scenarios([*base, *args["scenarios"]])
+    report = _load(args).compare_scenarios([*base, *args["scenarios"]], keep_award=True)
+    asked = [None, *(s.get("changes") for s in args["scenarios"])]
+    first = report["results"][0]
+    for row, changes in zip(report["results"], asked):
+        if row["status"] == "infeasible":
+            row["say_to_user"] = no_award_because(_solver.why_not(changes))
+            row["next"] = "For the ways out, call diagnose with this scenario's changes added to corrections."
+        elif "allocations" in row:
+            row["suppliers"] = _shares(row)
+            if row is not first and "allocations" in first:
+                row["moved"] = _moved(first, row)
     if args.get("include_awards"):
         report["results"] = [_brief(r) if "allocations" in r else r for r in report["results"]]
     else:
         report["results"] = [
-            {k: v for k, v in r.items() if k in ("name", "status", "tco", "optimal", "note")} for r in report["results"]
+            {k: v for k, v in r.items() if k not in ("allocations", "rebates", "seconds")} for r in report["results"]
         ]
     return report
 
 
+def _moved(before: dict, after: dict) -> dict:
+    """Which parts change hands, the largest first."""
+    was, now = ({(a["part"], s["supplier"]): s["qty"] for a in award["allocations"] for s in a["suppliers"]}
+                for award in (before, after))
+    parts: dict[str, dict] = {}
+    for part, supplier in sorted({*was, *now}):
+        units = now.get((part, supplier), 0) - was.get((part, supplier), 0)
+        if units:
+            parts.setdefault(part, {})[supplier] = units
+    largest = sorted(parts.items(), key=lambda p: -max(p[1].values(), default=0))
+    return {"parts": len(parts), "largest": [{"part": p, "units": u} for p, u in largest[:MOST_MOVES]]}
+
+
+def _shares(award: dict) -> list[dict]:
+    """Who ends up with how much, in units and in spend."""
+    from .report import _award_summary
+
+    rows = _award_summary(award)["suppliers"]
+    volume = sum(r["qty"] for r in rows)
+    return [{"supplier": r["supplier"], "units": r["qty"], "units_pct": share(r["qty"], volume),
+             "spend": r["spend"], "spend_pct": r["share_pct"]} for r in rows[:MOST_PARTS]]
+
+
 def _diagnose(args: dict) -> dict:
     report = _load(args).diagnose()
-    groups = report.get("parts") or ([report] if "fixes" in report else [])
+    groups = list(report.get("parts") or ([report] if "fixes" in report else []))
+    if "fixes_for_all" in report:
+        groups.append({"fixes": report["fixes_for_all"]})
+        report["next"] = ("Every blocked part needs a fix, unless fixes_for_all has one that covers them. Add the ones the "
+                          "user prefers to corrections and call diagnose again.")
+    if "across_parts_too" in report:
+        groups.append({"fixes": report["across_parts_too"]})
+        report["say_to_user"] = ("Exceptions for the blocked parts are not enough: the limits across parts cannot hold "
+                                 "either.")
+        report["next"] = ("Offer fixes_for_all first, because each of those is enough alone. Otherwise the user needs a fix "
+                          "for every blocked part and also one from across_parts_too, which may have to go further once "
+                          "the exceptions are narrower. Add them to corrections and call diagnose again.")
     for group in groups:
         for row in group["fixes"]:
-            row["say_to_user"] = fix(row)
+            row["say_to_user"] = fix(row) + (f", for a total of {money(row['tco'])}" if "tco" in row else "")
+        if len(group["fixes"]) > MOST_FIXES:
+            group["fixes_not_listed"] = len(group["fixes"]) - MOST_FIXES
+            group["fixes"] = group["fixes"][:MOST_FIXES]
     if report["status"] == "feasible":
         report["say_to_user"] = "An award is possible, so nothing needs fixing."
     return report
@@ -376,6 +489,21 @@ def _solve_trace(args: dict) -> dict:
     for phase in trace["phases"]:
         phase["vars"] = [v for v in phase["vars"] if v["part"] in wanted]
     return trace
+
+
+def _write_award(args: dict) -> dict:
+    from .report import award_csv
+
+    path = allowed_path(args["output_path"], write=True, kinds=(".csv",))
+    if os.path.exists(path) and not args.get("overwrite"):
+        raise ToolError(f"{path} already exists. Choose another name, or pass overwrite if the user agrees.")
+    award = _load(args).solve(changes=args.get("changes"))
+    if award is None:
+        return dict(_NO_AWARD)
+    write_whole(path, award_csv(award))
+    return {"status": "ok", "written_to": path, "tco": award["tco"], "optimal": award["optimal"], "proof": proof(award),
+            "parts": len(award["allocations"]), "lines": sum(len(a["suppliers"]) for a in award["allocations"]),
+            "suppliers": _shares(award)}
 
 
 def _write_report(args: dict) -> dict:
@@ -406,6 +534,7 @@ _HANDLERS: dict[str, Callable[[dict], dict]] = {
     "read_rules": lambda args: _load(args).rules(),
     "solve_multiperiod": _solve_multiperiod,
     "solve_trace": _solve_trace,
+    "write_award": _write_award,
     "write_report": _write_report,
 }
 
@@ -471,6 +600,10 @@ def _call(params: dict) -> dict:
         if missing:
             raise ToolError(f"{name} needs {' and '.join(missing)}")
         payload = _HANDLERS[name](args)
+        if name not in ("get_advice", "validate_data"):  # they report the data themselves
+            warnings = _solver.data_warnings() if _solver else []
+            if warnings:
+                payload = {**payload, "data_warnings": warnings[:MOST_FIXES]}
     except (P2CLPFDError, OSError, TypeError, ValueError) as exc:
         return {"content": [{"type": "text", "text": f"Error: {exc}"}], "isError": True}
     text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))

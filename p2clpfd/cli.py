@@ -100,6 +100,8 @@ def _load(args: argparse.Namespace) -> Solver:
         solver.load_text(sys.stdin.read())
     else:
         solver.load(args.file, sheet=args.sheet)
+    if args.fix:
+        solver.correct(args.fix)
     if getattr(args, "increment", None):
         solver.set_award_grid(args.increment)
     return solver
@@ -229,9 +231,17 @@ def _render_diagnosis(report: dict) -> str:
         out.append(f"\n{title}")
         if fixes:
             out.append("Any one of these is enough:" if len(fixes) > 1 else "This is enough:")
-            out += [f"  - {fix(f)}" for f in fixes]
+            out += [f"  - {fix(f)}" + (f", for a total of {money(f['tco'])}" if "tco" in f else "") for f in fixes]
         else:
             out.append("No single change is enough: more than one rule has to give.")
+    if report.get("fixes_for_all"):
+        out.append("\nFor the whole event, any one of these is enough:")
+        out += [f"  - {fix(f)}, for a total of {money(f['tco'])}" for f in report["fixes_for_all"]]
+    if "across_parts_too" in report:
+        out.append("\nExceptions for the blocked parts are not enough: the limits across parts cannot hold either.")
+        if report["across_parts_too"]:
+            out.append("With those exceptions, one of these is needed as well, or more of it:")
+            out += [f"  - {fix(f)}" for f in report["across_parts_too"]]
     hidden = report.get("blocked_parts", 0) - len(report.get("parts", []))
     if hidden > 0:
         out.append(f"\n{hidden} more parts are blocked too.")
@@ -427,7 +437,14 @@ def cmd_solve(args: argparse.Namespace) -> int:
         _show(args, {"status": "over_budget" if over else "infeasible", "tco": None, "allocations": []},
               f"\nNo award costs {money(args.max_cost)} or less." if over else _NO_AWARD)
         return EXIT_NO_ANSWER
-    _show(args, award, _render_award(award, solver.award_grid))
+    if args.output:
+        from .report import award_csv
+
+        try:
+            write_whole(args.output, award_csv(award))
+        except OSError as exc:
+            raise DataError(f"could not write {args.output}: {exc}") from None
+    _show(args, award, _render_award(award, solver.award_grid) + (f"\n\nwrote {args.output}" if args.output else ""))
     return EXIT_OK
 
 
@@ -621,6 +638,9 @@ def build_parser() -> argparse.ArgumentParser:
         p = sub.add_parser(name, help=text, description=text, aliases=aliases)
         p.add_argument("file", help=".csv, .tsv, .xlsx or .json with one row per quote, or - for stdin")
         p.add_argument("--sheet", help="worksheet to read from an Excel file (default: the first)")
+        p.add_argument("--fix", action="append", metavar="CHANGES",
+                       help='correct the data or add a rule first, such as "supplier=\'TI Inc\' rename=TI" or '
+                            '"global_share_cap=40" (repeatable)')
         p.add_argument("--json", action="store_true", help="print JSON")
         if solves:
             p.add_argument("--increment", type=float, metavar="PCT",
@@ -640,8 +660,9 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--scenarios-file", metavar="FILE", help="JSON list of {name, changes}")
 
     with_step(command("advise", cmd_advise, "the award, and what to do about it"))
-    command("solve", cmd_solve, "the cheapest award that follows the rules").add_argument(
-        "--max-cost", type=float, metavar="MONEY", help="refuse any award above this")
+    p = command("solve", cmd_solve, "the cheapest award that follows the rules")
+    p.add_argument("--max-cost", type=float, metavar="MONEY", help="refuse any award above this")
+    p.add_argument("-o", "--output", metavar="FILE", help="also save the award as CSV")
 
     p = command("why", cmd_why, "why a supplier won or lost a part, and what more would cost")
     p.add_argument("supplier")

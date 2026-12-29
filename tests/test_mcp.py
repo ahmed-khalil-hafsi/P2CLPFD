@@ -85,7 +85,7 @@ class TestProtocol(unittest.TestCase):
         for tool in mcp.TOOLS:
             self.assertGreater(len(tool["description"]), 60, tool["name"])
             self.assertLessEqual(set(tool["inputSchema"]["required"]), set(tool["inputSchema"]["properties"]))
-            self.assertEqual(tool["annotations"]["readOnlyHint"], tool["name"] != "write_report")
+            self.assertEqual(tool["annotations"]["readOnlyHint"], not tool["name"].startswith("write_"))
 
     def test_the_column_reference_covers_every_column(self):
         text = mcp.handle(request("resources/read", {"uri": mcp.SCHEMA_URI}))["result"]["contents"][0]["text"]
@@ -142,12 +142,86 @@ class TestTools(unittest.TestCase):
         self.assertEqual(fixes[0]["say_to_user"], "raise a's capacity on p to 7 (now 4)")
         self.assertEqual(answer("diagnose", file=TINY)["status"], "feasible")
 
+    def test_diagnose_says_when_exceptions_for_parts_are_not_enough(self):
+        # Slow is out, so q has nobody, and a alone cannot carry p, r and s at 50%.
+        rows = [{"part": p, "supplier": s, "demand": 10, "unit_cost": 5, "lead_time": 60 if s == "slow" else 10}
+                for p in "pqrs" for s in ("fast", "slow") if (p, s) != ("q", "fast")]
+        rules = [{"global_share_cap": 50}, {"max_lead_time": 30}]
+        report = answer("diagnose", rows=rows, corrections=rules)
+        self.assertEqual([p["part"] for p in report["parts"]], ["q"])
+        self.assertIn("raise the share cap on fast to 75% (now 50%)",
+                      [f["say_to_user"] for f in report["across_parts_too"]])
+        self.assertIn("not enough", report["say_to_user"])
+        partly = [*rules, {"part": "q", "max_lead_time": None}]
+        self.assertEqual(answer("diagnose", rows=rows, corrections=partly)["status"], "portfolio_blocked")
+        done = [{"global_share_cap": 75}, *partly[1:]]
+        self.assertEqual(answer("diagnose", rows=rows, corrections=done)["status"], "feasible")
+        # With a looser cap from the start, an exception for q is all it takes.
+        self.assertNotIn("across_parts_too", answer("diagnose", rows=rows, corrections=done[:2]))
+
     def test_the_rest_answer(self):
         self.assertEqual(answer("validate_data", file=TINY)["status"], "ok")
         self.assertEqual(len(answer("read_rules", file=SAMPLE)["parts"]), 2)
         self.assertEqual(answer("solve_multiperiod", file=TINY_MULTIPERIOD)["tco"], 420)
         trace = answer("solve_trace", file=SAMPLE, parts=["part1"])
         self.assertEqual({v["part"] for p in trace["phases"] for v in p["vars"]}, {"part1"})
+
+    def test_corrections_and_warnings_travel_with_every_answer(self):
+        text = "part,supplier,demand,unit_cost\na,Acme GmbH,10,4\nb,ACME,10,4\na,Zed,10,5\nb,Zed,10,500\n"
+        raw = answer("solve_allocation", csv_text=text)
+        self.assertEqual(len(raw["data_warnings"]), 2)
+        self.assertIn("as it was read", answer("get_advice", csv_text=text)["proof"])
+        fixes = [{"supplier": "Acme GmbH", "rename": "ACME"}, {"supplier": "Zed", "part": "b", "unit_cost": 5},
+                 {"global_share_cap": 60}]
+        fixed = answer("solve_allocation", csv_text=text, corrections=fixes)
+        self.assertEqual(fixed["tco"], 12 * 4 + 8 * 5)
+        self.assertNotIn("data_warnings", fixed)
+        self.assertEqual(answer("get_advice", csv_text=text, corrections=fixes)["tco"], 88)
+        self.assertTrue(call("get_advice", csv_text=text, corrections=[{"supplier": "Nope", "rename": "x"}])["isError"])
+
+    def test_what_if_says_what_not_reacting_costs(self):
+        rows = [{"part": "p", "supplier": "a", "demand": 10, "unit_cost": 4},
+                {"part": "p", "supplier": "b", "demand": 10, "unit_cost": 5}]
+        report = answer("compare_scenarios", rows=rows, scenarios=[
+            {"name": "a +50%", "changes": [{"supplier": "a", "unit_cost": "+50%"}]},
+            {"name": "no a", "changes": [{"supplier": "a", "exclude": True}]},
+            {"name": "nobody", "changes": [{"supplier": "a", "capacity": 1}, {"supplier": "b", "capacity": 1}]}])
+        _, dearer, without, nobody = report["results"]
+        self.assertEqual((dearer["tco"], dearer["kept_award_tco"]), (50, 60))
+        self.assertEqual((without["tco"], without["kept_award_tco"]), (50, None))
+        self.assertIn("diagnose", nobody["next"])
+        self.assertIn("p cannot be sourced under its own rules", nobody["say_to_user"])
+        self.assertNotIn("across parts", nobody["say_to_user"])
+        self.assertEqual(dearer["moved"], {"parts": 1, "largest": [{"part": "p", "units": {"a": -10, "b": 10}}]})
+        self.assertEqual(dearer["suppliers"][0], {"supplier": "b", "units": 10, "units_pct": 100, "spend": 50,
+                                                  "spend_pct": 100})
+
+    def test_a_long_award_says_it_is_cut_and_can_be_saved_whole(self):
+        rows = [{"part": f"p{i}", "supplier": s, "demand": 10, "unit_cost": c} for i in range(50)
+                for s, c in (("=a", 1), ("b", 2))]
+        cut = answer("solve_allocation", rows=rows)
+        self.assertEqual((next(iter(cut)), len(cut["allocations"]), cut["parts_not_listed"]), ("incomplete", 40, 10))
+        whole = answer("solve_allocation", rows=rows, parts=[r["part"] for r in rows[::2]])
+        self.assertEqual(len(whole["allocations"]), 50)
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "award.csv")
+            self.assertEqual(answer("write_award", rows=rows, output_path=path)["lines"], 50)
+            with open(path, encoding="utf-8") as fh:
+                lines = fh.read().splitlines()
+            self.assertEqual((len(lines), lines[1]), (51, "p0,'=a,10,1,10,0"))
+            self.assertTrue(call("write_award", rows=rows, output_path=path)["isError"])
+            answer("write_award", rows=rows, output_path=path, overwrite=True)
+            theirs = os.path.join(folder, "quotes.csv")
+            with open(theirs, "w", encoding="utf-8") as fh:
+                fh.write("part,supplier\n")
+            self.assertTrue(call("write_award", rows=rows, output_path=theirs, overwrite=True)["isError"])
+
+    def test_a_winning_price_that_is_a_rivals_quote_is_marked(self):
+        rows = [{"part": "p", "supplier": "a", "demand": 10, "unit_cost": 4},
+                {"part": "p", "supplier": "b", "demand": 10, "unit_cost": 5}]
+        reply = answer("explain_supplier", rows=rows, supplier="b", part="p")
+        self.assertEqual((reply["would_win_qty"], reply["would_win_at"]), (10, 3.99))
+        self.assertEqual(reply["same_as_quote_of"], ["a"])
 
     def test_write_report_will_not_overwrite_unasked(self):
         with tempfile.TemporaryDirectory() as folder:

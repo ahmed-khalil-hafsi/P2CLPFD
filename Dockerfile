@@ -1,7 +1,7 @@
 # P2CLPFD with its engine. Needs no network, no root and no writable disk to run:
 #   docker build -t p2clpfd .
 #   docker run --rm --network none --read-only -v "$PWD:/data:ro" p2clpfd quotes.csv
-FROM python:3.13-slim-trixie
+FROM python:3.15-slim-trixie
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends swi-prolog-nox \
